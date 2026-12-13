@@ -1,0 +1,86 @@
+# Fapio 伺服器（1 GB 的機器就跑得動）
+#
+#   turnkey   財政部 Turnkey 3.2.1（Java 17），本體掛在 /srv/fapio/turnkey volume
+#   postgres  同時給 fapio Platform（資料庫 fapio）與 Turnkey（資料庫 turnkey）用
+#
+# 第一次設定 Turnkey（文字模式，互動；**要先向平台申請開通來源 IP**，
+# 否則程式一啟動連中心端就 timeout，連設定選單都進不去）：
+#   docker compose run --rm -it turnkey ./run_cmd.sh
+# 設定完成（einvUserConfig.xml 的 db-config-ok 變 true）後啟動背景排程：
+#   docker compose up -d turnkey
+#
+# ⚠️ 官方安裝包**不含 JRE**（jre/ 是空目錄，手冊要求自己放）。
+# 我們的做法是把容器的 JAVA_HOME 連成 ./jre，由 turnkey-entrypoint.sh 處理。
+services:
+  turnkey:
+    image: eclipse-temurin:17-jre-noble
+    container_name: fapio-turnkey
+    restart: unless-stopped
+    working_dir: /opt/turnkey
+    entrypoint: ["/usr/local/bin/turnkey-entrypoint.sh"]
+    command: ["schedule"]
+    environment:
+      TZ: Asia/Taipei
+      LANG: C.UTF-8
+      # 1 GB 機器：JVM 最多 384 MB，序列 GC 省記憶體
+      JAVA_TOOL_OPTIONS: "-Xmx384m -Xss512k -XX:+UseSerialGC -Dfile.encoding=UTF-8"
+    volumes:
+      - ${TURNKEY_ENTRYPOINT:-../docker/turnkey-entrypoint.sh}:/usr/local/bin/turnkey-entrypoint.sh:ro
+      - /srv/fapio/turnkey:/opt/turnkey          # Turnkey 安裝目錄（含設定檔、H2 資料庫、自動更新）
+      - /srv/fapio/turnkey-work:/turnkey-work    # 五個工作目錄（B2B交換、存證、下載、配號、回應）
+      - /srv/fapio/certs:/turnkey-certs:ro       # 軟體憑證 PFX，唯讀
+    mem_limit: 640m
+    stdin_open: true
+    tty: true
+
+  postgres:
+    image: postgres:18-alpine
+    container_name: fapio-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-fapio}
+      POSTGRES_USER: ${POSTGRES_USER:-fapio}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD 未設定}
+      TZ: Asia/Taipei
+    volumes:
+      - fapio_postgres_data:/var/lib/postgresql
+    ports:
+      - "127.0.0.1:5432:5432"
+    mem_limit: 160m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-fapio} -d ${POSTGRES_DB:-fapio}"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+
+  api:
+    image: ghcr.io/renzeh/fapio-server:latest
+    container_name: fapio-api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-fapio}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-fapio}
+      PORT: "3010"
+      SELLER_TAX_ID: ${SELLER_TAX_ID}
+      SELLER_NAME: ${SELLER_NAME}
+      SELLER_ADDRESS: ${SELLER_ADDRESS:-}
+      SELLER_PERSON_IN_CHARGE: ${SELLER_PERSON_IN_CHARGE:-}
+      SELLER_EMAIL: ${SELLER_EMAIL:-}
+      TURNKEY_B2C_SRC_DIR: /turnkey-work/b2c-storage
+      TURNKEY_B2B_SRC_DIR: /turnkey-work/b2b-storage
+      TURNKEY_PROCESS_RESULT_DIR: /turnkey-work/process-result
+      TURNKEY_DOWNLOAD_DIR: /turnkey-work/download
+      ADMIN_TOKEN: ${ADMIN_TOKEN}
+      QR_AES_KEY: ${QR_AES_KEY:-}
+      TRUST_CLOUDFLARE: ${TRUST_CLOUDFLARE:-true}
+      TZ: Asia/Taipei
+    volumes:
+      - /srv/fapio/turnkey-work:/turnkey-work   # 與 turnkey 容器共用同一組工作目錄
+    ports:
+      - "127.0.0.1:3010:3010"
+    mem_limit: 256m
+
+volumes:
+  fapio_postgres_data:

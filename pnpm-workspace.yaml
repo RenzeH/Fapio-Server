@@ -1,0 +1,20 @@
+packages:
+  - packages/*
+  - apps/*
+allowBuilds:
+  esbuild: true
+  prisma: true
+  "@prisma/engines": true
+  "@prisma/client": true
+  sharp: true
+# 資安：Prisma CLI 間接相依的弱點版本，強制升到修補版（pnpm 12 的 overrides 要寫在這裡，不是 package.json）
+minimumReleaseAgeExclude:
+  - lucide-react@1.43.0
+overrides:
+  mysql2: ">=3.23.1"
+  deepmerge-ts: ">=8.0.0"
+  cross-spawn: ">=7.1.1"
+  effect: ">=3.22.1 <4"
+  fast-uri: ">=3.1.9 <4"
+  sharp: ">=0.35.5"
+  source-map-js: ">=1.2.2"

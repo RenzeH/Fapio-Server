@@ -1,0 +1,30 @@
+{
+  "name": "@fapio/db",
+  "version": "0.0.1",
+  "private": true,
+  "description": "Prisma schema、migrations 與資料庫存取（字軌配號用 SKIP LOCKED）",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "build": "prisma generate",
+    "generate": "prisma generate",
+    "migrate:dev": "prisma migrate dev",
+    "migrate:deploy": "prisma migrate deploy",
+    "typecheck": "prisma generate && tsc --noEmit",
+    "test": "echo \"（db 的測試在 apps/api 的整合測試裡）\""
+  },
+  "dependencies": {
+    "@prisma/adapter-pg": "7.10.0",
+    "@prisma/client": "7.10.0",
+    "pg": "8.23.0"
+  },
+  "devDependencies": {
+    "@types/pg": "8.20.0",
+    "prisma": "7.10.0",
+    "typescript": "5.9.3"
+  }
+}

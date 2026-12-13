@@ -1,0 +1,8 @@
+**/node_modules
+**/dist
+**/.turbo
+.git
+docs
+deploy
+docker
+**/*.test.ts

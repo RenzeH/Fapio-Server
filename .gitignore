@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.turbo/
+*.log
+.env
+.env.*
+!.env.example
+docker/turnkey-package/
+*.pfx
+*.p12
+packages/db/src/generated/

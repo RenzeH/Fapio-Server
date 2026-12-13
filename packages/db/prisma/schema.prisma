@@ -1,0 +1,402 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+/// App／整合方用的 API 金鑰。只存 sha256 雜湊；明碼只在建立當下回傳一次。
+model ApiKey {
+  id         String    @id @default(cuid())
+  name       String
+  prefix     String    /// 顯示用，例如 fap_live_a1b2
+  keyHash    String    @unique
+  scopes     String[]  @default(["invoice:write", "invoice:read", "track:read", "track:write"])
+  /// 到期後自動失效；null＝不到期（外部串接一律設到期日並定期換）
+  expiresAt  DateTime?
+  /// 非空時只接受這些來源 IP（CIDR 或單一 IP）
+  ipAllowlist String[] @default([])
+  /// 每分鐘請求上限
+  rateLimitPerMinute Int @default(120)
+  createdAt  DateTime  @default(now())
+  lastUsedAt DateTime?
+  revokedAt  DateTime?
+
+  @@map("api_keys")
+}
+
+/// 冪等鍵：外部系統重送同一個請求，回同一張發票，不燒號碼
+model IdempotencyKey {
+  id            String   @id @default(cuid())
+  apiKeyId      String
+  key           String
+  requestHash   String
+  invoiceNumber String
+  createdAt     DateTime @default(now())
+
+  @@unique([apiKeyId, key])
+  @@index([createdAt])
+  @@map("idempotency_keys")
+}
+
+/// 伺服器設定（單列，id 固定 "singleton"）。
+/// 有值就蓋過環境變數 —— 這樣賣方資料與 QRCode 金鑰可以從 App 改，不必 SSH 進機器改 .env。
+model ServerSetting {
+  id                   String   @id @default("singleton")
+  sellerName           String?
+  sellerTaxId          String?
+  sellerAddress        String?
+  sellerPersonInCharge String?
+  sellerEmail          String?
+  /// 財政部 QRCode 加密金鑰（32 個十六進位字元）。只寫不讀：API 永遠不回傳它。
+  qrAesKey             String?
+  updatedAt            DateTime @updatedAt
+  updatedByKeyId       String?
+
+  @@map("server_settings")
+}
+
+/// 稽核：誰（哪把金鑰、哪個 IP）做了什麼
+model AuditLog {
+  id       String   @id @default(cuid())
+  at       DateTime @default(now())
+  actor    String   /// api-key:<prefix> | admin | system
+  apiKeyId String?
+  ip       String?
+  action   String   /// invoice.issue | invoice.void | track.add | apikey.create | apikey.revoke | auth.fail
+  target   String?
+  ok       Boolean  @default(true)
+  detail   String?
+
+  @@index([at])
+  @@index([apiKeyId, at])
+  @@map("audit_logs")
+}
+
+/// 一段字軌（大平台配號 50 號一組，這裡允許整段起迄）
+model TrackSegment {
+  id        String        @id @default(cuid())
+  period    String        /// 期別，以期首月表示，例如 2026-09
+  prefix    String        /// 兩個大寫英文字母
+  start     Int
+  end       Int
+  source    String        @default("manual") /// manual | platform-file
+  createdAt DateTime      @default(now())
+  numbers   TrackNumber[]
+
+  @@unique([prefix, start, period])
+  @@map("track_segments")
+}
+
+enum TrackState {
+  unused
+  allocated
+  issued
+  uploaded
+  voided
+}
+
+/// 每一個號碼一列。unique index 是防重號的最後一道牆。
+model TrackNumber {
+  id        String       @id @default(cuid())
+  segment   TrackSegment @relation(fields: [segmentId], references: [id], onDelete: Cascade)
+  segmentId String
+  period    String
+  number    String       @unique
+  state     TrackState   @default(unused)
+  invoice   Invoice?
+  updatedAt DateTime     @updatedAt
+
+  @@index([period, state, number])
+  @@map("track_numbers")
+}
+
+enum InvoiceStatus {
+  issued     /// 已配號、XML 尚未寫入 Turnkey
+  queued     /// XML 已寫入 Turnkey 來源目錄，等它上傳
+  uploaded   /// 大平台回應成功
+  failed     /// 大平台或 Turnkey 回應失敗
+  voided     /// 已作廢
+}
+
+model Invoice {
+  id            String        @id @default(cuid())
+  number        String        @unique
+  trackNumber   TrackNumber   @relation(fields: [trackNumberId], references: [id])
+  trackNumberId String        @unique
+  period        String
+  randomCode    String
+  invoiceDate   String        /// YYYYMMDD（台灣時間）
+  invoiceTime   String        /// HH:mm:ss
+  issuedAt      DateTime      @default(now())
+  buyerTaxId    String
+  buyerName     String        @default("")
+  buyerEmail    String?
+  invoiceType   String        @default("07")
+  taxType       String        @default("1")
+  taxRate       Decimal       @default(0.05) @db.Decimal(5, 4)
+  carrierType   String?
+  carrierId1    String?
+  carrierId2    String?
+  npoban        String?
+  printMark     String        @default("N")
+  salesAmount   Int
+  freeTaxAmount Int           @default(0)
+  zeroTaxAmount Int           @default(0)
+  taxAmount     Int
+  totalAmount   Int
+  status        InvoiceStatus @default(issued)
+  xml           String
+  xmlPath       String?
+  qrLeft        String?
+  qrRight       String?
+  uploadedAt    DateTime?
+  resultCode    String?
+  resultMessage String?
+  voidReason    String?
+  voidedAt      DateTime?
+  issuedByKeyId String?
+  voidedByKeyId String?
+  items         InvoiceItem[]
+  logs          TransportLog[]
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+
+  @@index([period, status])
+  @@index([issuedAt])
+  @@index([buyerTaxId])
+  @@map("invoices")
+}
+
+model InvoiceItem {
+  id          String  @id @default(cuid())
+  invoice     Invoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  invoiceId   String
+  seq         Int
+  description String
+  quantity    Decimal @db.Decimal(12, 4)
+  unit        String?
+  unitPrice   Decimal @db.Decimal(12, 4)
+  amount      Int
+
+  @@unique([invoiceId, seq])
+  @@map("invoice_items")
+}
+
+/// 每一步傳輸紀錄：寫入 XML、ProcessResult、作廢 XML……給 App 的「傳輸」時間軸用。
+/// 發票與折讓證明單共用這張表，兩個外鍵都是選填（一筆紀錄只會掛其中一邊）。
+model TransportLog {
+  id          String     @id @default(cuid())
+  invoice     Invoice?   @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  invoiceId   String?
+  allowance   Allowance? @relation(fields: [allowanceId], references: [id], onDelete: Cascade)
+  allowanceId String?
+  kind        String     /// xml-written | process-result | void-written | void-local | error
+  ok          Boolean    @default(true)
+  message     String
+  payload     String?
+  at          DateTime   @default(now())
+
+  @@index([invoiceId, at])
+  @@index([allowanceId, at])
+  @@map("transport_logs")
+}
+
+enum AllowanceStatus {
+  issued     /// 已開立，XML 尚未寫入 Turnkey
+  queued     /// XML 已寫入來源目錄，等它上傳
+  uploaded   /// 大平台回應成功
+  failed     /// 大平台或 Turnkey 回應失敗
+  voided     /// 已作廢（G0501）
+}
+
+/// 折讓證明單（MIG 4.1 G0401）。
+/// 4.1 起只能由賣方開立，所以沒有「買方開立」那條路；作廢走 G0501。
+model Allowance {
+  id            String          @id @default(cuid())
+  /// 折讓證明單號碼，1~16 碼，**跨年也不得重複**（平台會剔退）
+  number        String          @unique
+  allowanceDate String          /// YYYYMMDD（台灣時間）
+  period        String          /// 期別，以期首月表示，例如 2026-09
+  buyerTaxId    String
+  buyerName     String          @default("")
+  buyerEmail    String?
+  /// 不含稅之進貨額合計
+  totalAmount   Int
+  /// 營業稅額合計
+  taxAmount     Int
+  status        AllowanceStatus @default(issued)
+  xml           String
+  xmlPath       String?
+  uploadedAt    DateTime?
+  resultCode    String?
+  resultMessage String?
+  voidReason    String?
+  voidedAt      DateTime?
+  voidXmlPath   String?
+  issuedAt      DateTime        @default(now())
+  issuedByKeyId String?
+  voidedByKeyId String?
+  items         AllowanceItem[]
+  logs          TransportLog[]
+  createdAt     DateTime        @default(now())
+  updatedAt     DateTime        @updatedAt
+
+  @@index([period, status])
+  @@index([issuedAt])
+  @@index([buyerTaxId])
+  @@map("allowances")
+}
+
+/// 折讓明細。每一列都指回被折讓的那張原發票（可以一張折讓單折多張發票）。
+model AllowanceItem {
+  id                    String    @id @default(cuid())
+  allowance             Allowance @relation(fields: [allowanceId], references: [id], onDelete: Cascade)
+  allowanceId           String
+  /// 折讓證明單明細排列序號
+  seq                   Int
+  originalInvoiceNumber String
+  originalInvoiceDate   String
+  /// 對應原發票明細的排列序號
+  originalSeq           Int?
+  description           String
+  quantity              Decimal   @db.Decimal(12, 4)
+  unit                  String?
+  unitPrice             Decimal   @db.Decimal(12, 4)
+  /// 不含稅之進貨額
+  amount                Int
+  /// 營業稅額
+  tax                   Int
+  taxType               String    @default("1")
+
+  @@unique([allowanceId, seq])
+  @@index([originalInvoiceNumber])
+  @@map("allowance_items")
+}
+
+model Product {
+  id        String   @id @default(cuid())
+  name      String
+  unitPrice Int
+  unit      String?
+  active    Boolean  @default(true)
+  sortOrder Int      @default(0)
+  createdAt DateTime @default(now())
+
+  @@map("products")
+}
+
+model Buyer {
+  id      String  @id @default(cuid())
+  taxId   String  @unique
+  name    String
+  email   String?
+  address String?
+
+  @@map("buyers")
+}
+
+/// 進項發票（平台下載的 E0502）。這是「別人開給我們的」，跟銷項的 Invoice 是兩回事，不要混。
+model IncomingInvoice {
+  id            String                @id @default(cuid())
+  invoiceNumber String                @unique
+  invoiceDate   String                /// YYYYMMDD
+  invoiceTime   String?
+  period        String                /// 期別，以期首月表示，例如 2026-09
+  /// 平台上的現況代碼，原樣保留
+  currentStatus String                @default("")
+  sellerId      String
+  sellerName    String?
+  buyerId       String
+  taxType       String                @default("1")
+  salesAmount   Int
+  freeTaxAmount Int                   @default(0)
+  zeroTaxAmount Int                   @default(0)
+  taxAmount     Int
+  totalAmount   Int
+  /// 能不能扣抵進項稅額。預設可以，使用者可以改（例如交際應酬、自用乘人小客車）
+  deductible    Boolean               @default(true)
+  source        String                @default("E0502")
+  importedAt    DateTime              @default(now())
+  items         IncomingInvoiceItem[]
+
+  @@index([period])
+  @@index([sellerId])
+  @@map("incoming_invoices")
+}
+
+model IncomingInvoiceItem {
+  id          String          @id @default(cuid())
+  invoice     IncomingInvoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  invoiceId   String
+  seq         Int
+  description String
+  quantity    Decimal         @db.Decimal(12, 4)
+  unit        String?
+  unitPrice   Decimal         @db.Decimal(12, 4)
+  amount      Int
+
+  @@unique([invoiceId, seq])
+  @@map("incoming_invoice_items")
+}
+
+/// 進項折讓（平台下載的 E0503）：別人開給我們的折讓，會沖減我們的可扣抵進項
+model IncomingAllowance {
+  id              String   @id @default(cuid())
+  allowanceNumber String   @unique
+  allowanceDate   String
+  period          String
+  currentStatus   String   @default("")
+  sellerId        String
+  buyerId         String
+  totalAmount     Int      /// 不含稅
+  taxAmount       Int
+  source          String   @default("E0503")
+  importedAt      DateTime @default(now())
+
+  @@index([period])
+  @@map("incoming_allowances")
+}
+
+/// 中獎清冊（平台下載的 E0504）
+model Prize {
+  id            String    @id @default(cuid())
+  invoiceNumber String
+  /// 中獎期別（民國年＋雙月，例如 11510），照平台給的
+  yearMonth     String
+  invoiceDate   String
+  buyerId       String
+  totalAmount   Int
+  /// 獎別代碼，原樣保留
+  prizeType     String
+  prizeAmount   Int
+  carrierType   String?
+  carrierId1    String?
+  depositMark   String?
+  /// 已經通知過買方的時間（我們不主動寄信，這欄給人工標記用）
+  notifiedAt    DateTime?
+  importedAt    DateTime  @default(now())
+
+  @@unique([invoiceNumber, prizeType])
+  @@index([yearMonth])
+  @@map("prizes")
+}
+
+/// 每一期的申報補充資料：我們拿不到、只能由使用者填的數字
+model VatPeriod {
+  id               String   @id @default(cuid())
+  period           String   @unique /// 期首月，例如 2026-09
+  /// 上期累積留抵稅額
+  previousCredit   Int      @default(0)
+  /// 非電子發票的可扣抵進項（收據、海關代徵…）：未稅金額與稅額
+  otherPurchase    Int      @default(0)
+  otherPurchaseTax Int      @default(0)
+  /// 不可扣抵的進項金額（交際應酬之類）
+  nonDeductible    Int      @default(0)
+  note             String?
+  updatedAt        DateTime @updatedAt
+
+  @@map("vat_periods")
+}
