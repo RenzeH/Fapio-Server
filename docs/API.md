@@ -53,7 +53,7 @@ curl -s https://invoice.your-company.tw/v1/me -H "Authorization: Bearer $KEY"
     "createdAt": "2026-09-01T02:00:00.000Z"
   },
   "seller": { "taxId": "12345675", "name": "示範商店" },
-  "server": { "version": "0.3.1", "qrSigning": true }
+  "server": { "version": "0.3.2", "qrSigning": true }
 }
 ```
 
@@ -184,6 +184,8 @@ curl -s -X POST https://invoice.your-company.tw/v1/allowances \
 | `allowanceDate` |  | 預設今天。**不能早於原發票開立日** |
 | `buyerName` |  | 預設沿用原發票；B2C 沒有買方名稱時填「消費者」 |
 
+跟開立發票一樣可以帶 `Idempotency-Key`，重送會回原本那張，不會折兩次。**建議每次都帶**。
+
 折讓單號由伺服器配：`賣方統編後 4 碼 + YYYYMMDD + 4 碼流水`（16 碼，規格要求跨年不得重複）。
 
 **會被擋下來的情況**：找不到原發票（404）、原發票已作廢（409 `invoice_voided`）、
@@ -286,7 +288,7 @@ curl -s -X PATCH https://invoice.your-company.tw/v1/settings \
 
 ## 11. 健康檢查
 
-`GET /health` 不需要金鑰，回 `{"status":"ok","db":"ok","version":"0.3.1"}`。適合放進你的監控。
+`GET /health` 不需要金鑰，回 `{"status":"ok","db":"ok","version":"0.3.2"}`。適合放進你的監控。
 
 ## 期末、平台下載檔與申報
 

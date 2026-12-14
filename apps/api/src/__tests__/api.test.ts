@@ -1057,6 +1057,45 @@ d('fapio API（整合）', () => {
       expect(await filesOf(n)).toHaveLength(1)
     })
 
+    it('折讓帶同一個重送編號：同時送也只開一張，內容不同 422，跟發票的鍵不相干', async () => {
+      const key = 'shared-key-0001'
+      const inv = await issue(1050, { ...H, 'idempotency-key': key })
+      const send = async (totalIncludingTax: number) => {
+        const r = await app.request('/v1/allowances', {
+          method: 'POST',
+          headers: { ...H, 'idempotency-key': key },
+          body: JSON.stringify({ items: [{ invoiceNumber: inv, seq: 1, totalIncludingTax }] }),
+        })
+        return { status: r.status, body: await r.json() }
+      }
+      const all = await Promise.all([send(105), send(105), send(105)])
+      expect(all.map((r) => r.status).sort()).toEqual([200, 200, 201])
+      expect(new Set(all.map((r) => r.body.number)).size).toBe(1)
+      expect(all.filter((r) => r.body.replayed)).toHaveLength(2)
+      expect(await prisma.allowanceItem.count({ where: { originalInvoiceNumber: inv } })).toBe(1)
+      expect(await send(210)).toMatchObject({
+        status: 422,
+        body: { error: 'idempotency_conflict' },
+      })
+    })
+
+    it('/v1/me 與補簽 QR 用 App 改過的設定', async () => {
+      const n = await issue()
+      const h = await keyWith(['settings:write'], 'mesettings')
+      const set = (body: object) =>
+        app.request('/v1/settings', { method: 'PATCH', headers: h, body: JSON.stringify(body) })
+      expect((await set({ sellerName: '改過的店', qrAesKey: 'ab'.repeat(16) })).status).toBe(200)
+      const me = await (await app.request('/v1/me', { headers: H })).json()
+      expect(me).toMatchObject({ seller: { name: '改過的店' }, server: { qrSigning: true } })
+      const r = await app.request('/admin/qr/backfill', {
+        method: 'POST',
+        headers: { 'x-admin-token': cfg.ADMIN_TOKEN },
+      })
+      expect(r.status).toBe(200)
+      expect((await invoice(n)).qrLeft).toBeTruthy()
+      await set({ sellerName: '', qrAesKey: '' })
+    })
+
     it('冪等鍵跟發票一起寫入：鍵寫不進去就不會留下發票', async () => {
       const key = 'atomic-key-0001'
       const n = await issue(1050, { ...H, 'idempotency-key': key })

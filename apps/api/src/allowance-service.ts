@@ -106,6 +106,7 @@ export function createAllowanceService(prisma: PrismaClient, cfg: Config) {
     input: CreateAllowanceInput,
     keyId: string | null = null,
     now = new Date(),
+    idem: { apiKeyId: string; key: string; requestHash: string } | null = null,
   ) {
     const { date } = taipeiDateTime(now)
     const allowanceDate = input.allowanceDate ?? date
@@ -231,7 +232,7 @@ export function createAllowanceService(prisma: PrismaClient, cfg: Config) {
         throw new InvoiceError(400, 'invalid_allowance', e instanceof Error ? e.message : String(e))
       }
       try {
-        created = await prisma.allowance.create({
+        const createAllowance = prisma.allowance.create({
           data: {
             number,
             allowanceDate,
@@ -262,6 +263,14 @@ export function createAllowanceService(prisma: PrismaClient, cfg: Config) {
           },
           include: { items: true },
         })
+        // 冪等鍵跟折讓一起寫入，理由同 invoice-service 的 create
+        const [row] = await prisma.$transaction([
+          createAllowance,
+          ...(idem
+            ? [prisma.idempotencyKey.create({ data: { ...idem, invoiceNumber: number } })]
+            : []),
+        ])
+        created = row
       } catch (e) {
         // 同一天同時開兩張會撞號，重算一次再試
         if (attempt === 2) throw e

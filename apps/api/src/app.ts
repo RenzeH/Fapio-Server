@@ -24,9 +24,12 @@ import { clearSettingsCache, getSettings } from './settings.js'
 import { validate } from './validate.js'
 
 /** 版本號：/health 與 /v1/me 都用這一個，改一處就好 */
-const VERSION = '0.3.1'
+const VERSION = '0.3.2'
 
 type Env = { Variables: { apiKey: AuthedKey; requestId: string } }
+
+/** 外部系統給的冪等鍵 */
+const IDEMPOTENCY_KEY = /^[A-Za-z0-9_-]{8,128}$/
 
 const CUID = /^[a-z0-9]{20,32}$/
 
@@ -217,7 +220,8 @@ export function createApp(prisma: PrismaClient, cfg: Config) {
   })
   /** 金鑰晚到時補簽：把還沒有 QR 的發票重算並存起來（只補缺的，不覆蓋已有的） */
   admin.post('/qr/backfill', async (c) => {
-    if (!cfg.QR_AES_KEY) return c.json({ error: 'no_qr_key', message: '尚未設定 QR_AES_KEY' }, 400)
+    const s = await getSettings(prisma, cfg)
+    if (!s.qrAesKey) return c.json({ error: 'no_qr_key', message: '尚未設定 QR_AES_KEY' }, 400)
     const rows = await prisma.invoice.findMany({
       where: { qrLeft: null },
       include: { items: { orderBy: { seq: 'asc' } } },
@@ -235,13 +239,13 @@ export function createApp(prisma: PrismaClient, cfg: Config) {
           salesAmount: inv.salesAmount,
           totalAmount: inv.totalAmount,
           buyerTaxId: inv.buyerTaxId,
-          sellerTaxId: cfg.SELLER_TAX_ID,
+          sellerTaxId: s.sellerTaxId,
           items: inv.items.map((i) => ({
             description: i.description,
             quantity: Number(i.quantity),
             unitPrice: Number(i.unitPrice),
           })),
-          aesKeyHex: cfg.QR_AES_KEY,
+          aesKeyHex: s.qrAesKey,
         })
         await prisma.invoice.update({
           where: { id: inv.id },
@@ -277,8 +281,9 @@ export function createApp(prisma: PrismaClient, cfg: Config) {
    * 給串接的人（與 App 設定頁）確認手上的金鑰能做什麼：權限、速率上限、到期日。
    * 不需要任何 scope，只要金鑰有效就回。刻意不回傳金鑰本身，只回前綴。
    */
-  v1.get('/me', apiKeyAuth(prisma, null), (c) => {
+  v1.get('/me', apiKeyAuth(prisma, null), async (c) => {
     const key = c.get('apiKey')
+    const s = await getSettings(prisma, cfg)
     return c.json({
       key: {
         name: key.name,
@@ -289,8 +294,8 @@ export function createApp(prisma: PrismaClient, cfg: Config) {
         lastUsedAt: key.lastUsedAt,
         createdAt: key.createdAt,
       },
-      seller: { taxId: cfg.SELLER_TAX_ID, name: cfg.SELLER_NAME },
-      server: { version: VERSION, qrSigning: Boolean(cfg.QR_AES_KEY) },
+      seller: { taxId: s.sellerTaxId, name: s.sellerName },
+      server: { version: VERSION, qrSigning: Boolean(s.qrAesKey) },
     })
   })
 
@@ -422,7 +427,7 @@ export function createApp(prisma: PrismaClient, cfg: Config) {
       const body = c.req.valid('json')
       // 冪等：外部系統重送同一個 Idempotency-Key，回同一張，不燒第二個號碼
       const idem = c.req.header('idempotency-key')
-      if (idem !== undefined && !/^[A-Za-z0-9_-]{8,128}$/.test(idem))
+      if (idem !== undefined && !IDEMPOTENCY_KEY.test(idem))
         return c.json(
           { error: 'bad_idempotency_key', message: 'Idempotency-Key 須為 8 到 128 個英數字' },
           400,
@@ -563,18 +568,53 @@ export function createApp(prisma: PrismaClient, cfg: Config) {
     validate('json', createAllowanceSchema),
     async (c) => {
       const key = c.get('apiKey')
-      const a = await allowances.create(c.req.valid('json'), key.id)
-      await prisma.auditLog.create({
-        data: {
-          actor: `api-key:${key.prefix}`,
-          apiKeyId: key.id,
-          ip: key.ip,
-          action: 'allowance.issue',
-          target: a.number,
-          detail: `${a.totalAmount + a.taxAmount}`,
-        },
-      })
-      return c.json(serializeAllowance(a), 201)
+      const body = c.req.valid('json')
+      const header = c.req.header('idempotency-key')
+      if (header !== undefined && !IDEMPOTENCY_KEY.test(header))
+        return c.json(
+          { error: 'bad_idempotency_key', message: 'Idempotency-Key 須為 8 到 128 個英數字' },
+          400,
+        )
+      // 跟發票共用同一張表（單號記在 invoiceNumber 欄）。加前綴，同一個鍵用在發票和折讓才不會撞在一起
+      const idem = header ? `allowance:${header}` : null
+      const requestHash = sha256Hex(JSON.stringify(body))
+      const issue = async () => {
+        if (idem) {
+          const prev = await prisma.idempotencyKey.findUnique({
+            where: { apiKeyId_key: { apiKeyId: key.id, key: idem } },
+          })
+          if (prev) {
+            if (prev.requestHash !== requestHash)
+              return c.json(
+                { error: 'idempotency_conflict', message: '同一個 Idempotency-Key 但內容不同' },
+                422,
+              )
+            const a = await prisma.allowance.findUnique({
+              where: { number: prev.invoiceNumber },
+              include: { items: true },
+            })
+            if (a) return c.json({ ...serializeAllowance(a), replayed: true }, 200)
+          }
+        }
+        const a = await allowances.create(
+          body,
+          key.id,
+          new Date(),
+          idem ? { apiKeyId: key.id, key: idem, requestHash } : null,
+        )
+        await prisma.auditLog.create({
+          data: {
+            actor: `api-key:${key.prefix}`,
+            apiKeyId: key.id,
+            ip: key.ip,
+            action: 'allowance.issue',
+            target: a.number,
+            detail: `${a.totalAmount + a.taxAmount}`,
+          },
+        })
+        return c.json(serializeAllowance(a), 201)
+      }
+      return idem ? issueLock.run(`${key.id}:${idem}`, issue) : issue()
     },
   )
 
