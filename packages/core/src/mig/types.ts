@@ -46,6 +46,8 @@ export interface ProductItem {
   Quantity: number
   Unit?: string
   UnitPrice: number
+  /** 這一項的課稅別；沒給就跟整張發票一樣。XML 裡每一項都必須有 */
+  TaxType?: Exclude<TaxType, '9'>
   /** 小計：Quantity × UnitPrice（含稅或未稅依 TaxType 與開立習慣，B2C 慣用含稅） */
   Amount: number
   SequenceNumber: number
@@ -61,11 +63,10 @@ export interface F0401Main {
   InvoiceTime: string
   Seller: Party
   Buyer: Party
-  /** 買受人簽署適用零稅率銷售額申報適用註記（選填） */
-  CheckNumber?: string
   /** 買受人自訂編號（選填） */
   BuyerRemark?: '1' | '2' | '3' | '4'
   MainRemark?: string
+  /** 通關方式註記：1 非經海關出口、2 經海關出口（零稅率必填） */
   CustomsClearanceMark?: '1' | '2'
   Category?: string
   RelateNumber?: string
@@ -80,6 +81,8 @@ export interface F0401Main {
   NPOBAN?: string
   /** 隨機碼 4 位數字 */
   RandomNumber: string
+  /** 零稅率原因 71～79（零稅率必填） */
+  ZeroTaxRateReason?: string
   /** 銷售額（未稅）等金額欄位在 Amount 區塊 */
 }
 

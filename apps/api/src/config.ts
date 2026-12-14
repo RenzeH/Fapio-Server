@@ -9,13 +9,13 @@ const schema = z.object({
   SELLER_ADDRESS: z.string().optional(),
   SELLER_PERSON_IN_CHARGE: z.string().optional(),
   SELLER_EMAIL: z.string().optional(),
-  /** Turnkey 的 B2C／B2B 存證「上傳轉檔來源目錄」 */
-  TURNKEY_B2C_SRC_DIR: z.string().min(1),
-  TURNKEY_B2B_SRC_DIR: z.string().min(1),
-  /** Turnkey 解簽後的 Unpack/BAK/ProcessResult；空字串＝不監看 */
-  TURNKEY_PROCESS_RESULT_DIR: z.string().default(''),
-  /** Turnkey 的下載目錄（平台送來的 E0501 配號、E0502/E0503 進項、E0504 中獎清冊）；空字串＝不掃 */
-  TURNKEY_DOWNLOAD_DIR: z.string().default(''),
+  /** Turnkey 的工作目錄。底下的子目錄是 Turnkey 規定的，見 @fapio/turnkey 的 folders.ts */
+  TURNKEY_WORK_DIR: z.string().min(1).default('/turnkey-work'),
+  /** Turnkey 自己的資料庫，用來看每一張送出去的結果。沒設就用同一個 PostgreSQL 裡的 turnkey */
+  TURNKEY_DATABASE_URL: z
+    .string()
+    .optional()
+    .transform((v) => v || undefined),
   /** 財政部 QRCode 加密金鑰（32 個十六進位字元 = AES-128）。沒設就不簽 QR，發票照樣能開。 */
   QR_AES_KEY: z
     .string()
@@ -55,4 +55,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     throw new Error(`環境變數不完整或格式錯誤：${missing}`)
   }
   return r.data
+}
+
+export function turnkeyDatabaseUrl(cfg: Config): string {
+  if (cfg.TURNKEY_DATABASE_URL) return cfg.TURNKEY_DATABASE_URL
+  const u = new URL(cfg.DATABASE_URL)
+  u.pathname = '/turnkey'
+  u.search = ''
+  return u.toString()
 }

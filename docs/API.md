@@ -91,12 +91,14 @@ curl -s -X POST https://invoice.your-company.tw/v1/invoices \
 | `items[].unitPrice` | 是 | **含稅**單價 |
 | `items[].unit` | 否 | 單位，最長 6 字 |
 | `taxType` | 否 | `1` 應稅（預設）、`2` 零稅率、`3` 免稅 |
+| `customsClearanceMark` | 零稅率必填 | 通關方式：`1` 非經海關出口、`2` 經海關出口 |
+| `zeroTaxRateReason` | 零稅率必填 | 零稅率原因 `71` 到 `79`，對應營業稅法第 7 條第 1 到 9 款。例如 `71` 外銷貨物 |
 | `carrier` | 否 | `{ type, id }`。手機條碼 `3J0002`、自然人憑證 `CQ0001` |
 | `donate` | 否 | `{ npoban: "25885" }`，捐贈碼 3 到 7 位數字 |
 | `print` | 否 | 是否列印證明聯。沒給的話，沒載具也沒捐贈就視為要列印 |
 | `remark` | 否 | 備註 |
 
-載具與捐贈不能同時給。
+載具與捐贈不能同時給。捐贈的不能列印；存進載具的也不能列印，只有買方是公司而且用手機條碼時例外。
 
 回應 `201`：
 
@@ -245,10 +247,12 @@ curl -s -X POST https://invoice.your-company.tw/v1/tracks \
 | 400 | `zero_amount` | 總金額必須大於 0 |
 | 400 | `buyer_name_required` | B2B 沒給買方名稱 |
 | 400 | `carrier_and_donate` | 載具與捐贈同時給 |
+| 400 | `carrier_and_print`、`donate_and_print` | 存載具或捐贈的發票又要求列印 |
 | 401 | `unauthorized` | 沒帶金鑰、格式不對、金鑰無效或已撤銷 |
 | 403 | `forbidden` | 金鑰沒有該權限，或來源 IP 不在允許清單 |
 | 404 | `not_found` | 查不到這張發票 |
 | 409 | `track_exhausted` | 本期沒有可用字軌 |
+| 409 | `seller_address_required` | 還沒填公司地址，財政部規定發票要有 |
 | 409 | `already_voided` | 已經作廢過 |
 | 422 | `idempotency_conflict` | 同一個 Idempotency-Key 但內容不同 |
 | 429 | `rate_limited` | 超過這把金鑰的每分鐘上限，看 `retry-after` |
@@ -269,7 +273,7 @@ curl -s -X POST https://invoice.your-company.tw/v1/tracks \
 
 ## 9. 沒有 webhook（現在）
 
-上傳結果由伺服器輪詢 Turnkey 的 ProcessResult 目錄後寫回 `status`。要知道結果就查那張發票，或列表過濾 `status=failed`。真的需要推播再說，我們會加。
+上傳結果由伺服器每分鐘讀取 Turnkey 的處理紀錄後寫回 `status`，失敗時 `resultCode` 與 `resultMessage` 有原因。要知道結果就查那張發票，或列表過濾 `status=failed`。真的需要推播再說，我們會加。
 
 ## 10. 伺服器設定與狀態（App 也用這兩個）
 
@@ -305,11 +309,11 @@ curl -s -X PATCH https://invoice.your-company.tw/v1/settings \
 `POST /v1/tracks/import`　需要 `track:write`，body `{"xml":"<InvoiceAssignNo>…"}`
 會自動建好字軌區段；同一段配號重複匯入會跳過。
 
-### 讀取 Turnkey 下載目錄
+### 讀取平台送來的檔案
 
 `POST /v1/downloads/sync`　需要 `invoice:write`
 
-掃 `TURNKEY_DOWNLOAD_DIR`，把 E0501 配號、E0502 進項發票、E0503 進項折讓、
+平常每小時自動做一次，要馬上看到才需要呼叫。把 Turnkey 下載並解開的 E0501 配號、E0502 進項發票、E0503 進項折讓、
 E0504 中獎清冊吃進資料庫，處理完的檔案改名加 `.done`（重掃不會重複匯入）。
 
 ### 進項與中獎

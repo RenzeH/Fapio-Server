@@ -1,5 +1,6 @@
 import { mkdir, readdir, rename, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import type { UploadType } from './folders.js'
 
 /**
  * 把 XML 寫進 Turnkey 的「上傳轉檔來源目錄」。
@@ -8,7 +9,7 @@ import { join } from 'node:path'
  */
 export async function writeToTurnkeyDir(
   dir: string,
-  messageType: 'F0401' | 'F0501' | 'F0701' | 'G0401' | 'G0501' | 'E0402',
+  messageType: UploadType,
   key: string,
   xml: string,
 ): Promise<string> {

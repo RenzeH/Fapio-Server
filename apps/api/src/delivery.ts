@@ -1,6 +1,5 @@
-import { B2C_BUYER_IDENTIFIER } from '@fapio/core'
 import type { PrismaClient } from '@fapio/db'
-import { findInTurnkeyDir, writeToTurnkeyDir } from '@fapio/turnkey'
+import { findInTurnkeyDir, uploadDir, writeToTurnkeyDir } from '@fapio/turnkey'
 import type { Config } from './config.js'
 import { KeyedLock } from './security.js'
 
@@ -13,11 +12,9 @@ import { KeyedLock } from './security.js'
  */
 export const deliveryLock = new KeyedLock()
 
-const dirFor = (cfg: Config, buyerTaxId: string) =>
-  buyerTaxId === B2C_BUYER_IDENTIFIER ? cfg.TURNKEY_B2C_SRC_DIR : cfg.TURNKEY_B2B_SRC_DIR
-
 /** 檔案可能上次就寫好了，只是還沒記進資料庫；有就沿用，不要同一張送兩次 */
-async function write(dir: string, type: 'F0401' | 'G0401', number: string, xml: string) {
+async function write(cfg: Config, type: 'F0401' | 'G0401', number: string, xml: string) {
+  const dir = uploadDir(cfg.TURNKEY_WORK_DIR, type)
   return (
     (await findInTurnkeyDir(dir, type, number)) ?? (await writeToTurnkeyDir(dir, type, number, xml))
   )
@@ -28,7 +25,7 @@ export function deliverInvoice(prisma: PrismaClient, cfg: Config, number: string
   return deliveryLock.run(`invoice:${number}`, async () => {
     const inv = await prisma.invoice.findUnique({ where: { number } })
     if (inv?.status !== 'issued') return null
-    const path = await write(dirFor(cfg, inv.buyerTaxId), 'F0401', number, inv.xml)
+    const path = await write(cfg, 'F0401', number, inv.xml)
     await prisma.$transaction([
       prisma.invoice.update({
         where: { id: inv.id },
@@ -46,7 +43,7 @@ export function deliverAllowance(prisma: PrismaClient, cfg: Config, number: stri
   return deliveryLock.run(`allowance:${number}`, async () => {
     const a = await prisma.allowance.findUnique({ where: { number } })
     if (a?.status !== 'issued') return null
-    const path = await write(dirFor(cfg, a.buyerTaxId), 'G0401', number, a.xml)
+    const path = await write(cfg, 'G0401', number, a.xml)
     await prisma.$transaction([
       prisma.allowance.update({ where: { id: a.id }, data: { status: 'queued', xmlPath: path } }),
       prisma.transportLog.create({

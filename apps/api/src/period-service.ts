@@ -5,7 +5,6 @@ import {
   buildE0402Xml,
   computeVatReturn,
   type IncomingInvoice,
-  messageTypeOf,
   pad8,
   parseE0501,
   parseE0502,
@@ -15,9 +14,10 @@ import {
   type VatInput,
 } from '@fapio/core'
 import type { PrismaClient } from '@fapio/db'
-import { writeToTurnkeyDir } from '@fapio/turnkey'
+import { DOWNLOAD_TYPES, downloadDir, uploadDir, writeToTurnkeyDir } from '@fapio/turnkey'
 import type { Config } from './config.js'
 import { InvoiceError } from './invoice-service.js'
+import { KeyedLock } from './security.js'
 import { getSettings } from './settings.js'
 
 /**
@@ -30,6 +30,9 @@ function periodToYearMonth(period: string): string {
   if (!y || !m) throw new InvoiceError(400, 'bad_period', `期別格式不對：${period}`)
   return periodYearMonth(y, m)
 }
+
+/** 手動按下去跟每小時自動掃的會撞在一起，排隊做才不會同一個檔匯入兩次 */
+const downloadLock = new KeyedLock()
 
 export function createPeriodService(prisma: PrismaClient, cfg: Config) {
   /**
@@ -88,7 +91,7 @@ export function createPeriodService(prisma: PrismaClient, cfg: Config) {
       const entry: (typeof files)[number] = { track: prefix, ranges, xml }
       if (!dryRun)
         entry.path = await writeToTurnkeyDir(
-          cfg.TURNKEY_B2C_SRC_DIR,
+          uploadDir(cfg.TURNKEY_WORK_DIR, 'E0402'),
           'E0402',
           `${prefix}_${yearMonth}`,
           xml,
@@ -196,25 +199,24 @@ export function createPeriodService(prisma: PrismaClient, cfg: Config) {
   }
 
   /**
-   * 掃 Turnkey 的下載目錄，把 E0501～E0504 吃進資料庫，處理完的檔案改名加 `.done`。
-   * 認不出來的檔案原封不動留著，不要亂動別人的東西。
+   * 掃 Turnkey 解開的平台檔（Unpack/BAK/E050x/日期/小時），把 E0501～E0504 吃進資料庫，
+   * 處理完的檔案改名加 `.done`。重複讀到同一個檔也不會重複匯入。
    */
-  async function syncDownloads(dir: string) {
+  const syncDownloads = () => downloadLock.run('downloads', syncDownloadsOnce)
+
+  async function syncDownloadsOnce() {
     const summary = { tracks: 0, invoices: 0, allowances: 0, prizes: 0, files: 0, skipped: 0 }
-    let names: string[]
-    try {
-      names = await readdir(dir)
-    } catch {
-      return summary
+    const found: Array<{ type: (typeof DOWNLOAD_TYPES)[number]; full: string; name: string }> = []
+    for (const type of DOWNLOAD_TYPES) {
+      const entries = await readdir(downloadDir(cfg.TURNKEY_WORK_DIR, type), {
+        recursive: true,
+        withFileTypes: true,
+      }).catch(() => [])
+      for (const e of entries)
+        if (e.isFile() && !e.name.endsWith('.done') && !e.name.startsWith('.'))
+          found.push({ type, full: join(e.parentPath, e.name), name: e.name })
     }
-    for (const name of names) {
-      if (name.endsWith('.done') || name.startsWith('.')) continue
-      const type = messageTypeOf(name)
-      if (!type) {
-        summary.skipped++
-        continue
-      }
-      const full = join(dir, name)
+    for (const { type, full, name } of found) {
       let xml: string
       try {
         xml = await readFile(full, 'utf8')
@@ -369,4 +371,19 @@ export function createPeriodService(prisma: PrismaClient, cfg: Config) {
     vatReturn,
     invoicePeriodOf,
   }
+}
+
+/** 每小時自動匯入一次平台送來的檔（配號、進項、中獎） */
+export function startDownloadSync(prisma: PrismaClient, cfg: Config, everyMs = 3_600_000) {
+  const periods = createPeriodService(prisma, cfg)
+  const tick = () =>
+    periods
+      .syncDownloads()
+      .then((r) => {
+        if (r.files) console.log(`[downloads] 匯入 ${r.files} 個平台檔`)
+      })
+      .catch((e) => console.error('[downloads]', e instanceof Error ? e.message : e))
+  void tick()
+  const timer = setInterval(tick, everyMs)
+  return () => clearInterval(timer)
 }

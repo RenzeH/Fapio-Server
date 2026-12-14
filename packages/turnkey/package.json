@@ -1,7 +1,7 @@
 {
   "name": "@fapio/turnkey",
   "version": "0.0.1",
-  "description": "財政部 Turnkey watch 目錄介接：寫入 XML、監看 ProcessResult 回應",
+  "description": "財政部 Turnkey watch 目錄介接：寫入 XML、讀取處理結果",
   "license": "BUSL-1.1",
   "type": "module",
   "main": "./dist/index.cjs",
@@ -21,10 +21,6 @@
     "build": "tsup src/index.ts --format esm,cjs --dts --clean",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
-  },
-  "dependencies": {
-    "chokidar": "5.0.0",
-    "fast-xml-parser": "5.12.1"
   },
   "devDependencies": {
     "@types/node": "24.10.1",

@@ -97,7 +97,6 @@ jobs:
           docker run -d --name api --network host \
             -e DATABASE_URL=postgres://fapio:fapio@127.0.0.1:5432/fapio_test \
             -e SELLER_TAX_ID=12345675 -e SELLER_NAME=測試 -e ADMIN_TOKEN="$(openssl rand -hex 32)" \
-            -e TURNKEY_B2C_SRC_DIR=/turnkey-work/b2c-storage -e TURNKEY_B2B_SRC_DIR=/turnkey-work/b2b-storage \
             "$IMAGE@$DIGEST"
           docker image inspect "$IMAGE@$DIGEST" --format '{{.Architecture}}' | grep -qx '${{ matrix.arch }}'
           for _ in $(seq 60); do

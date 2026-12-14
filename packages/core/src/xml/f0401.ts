@@ -47,7 +47,6 @@ export function buildF0401Xml(invoice: F0401Invoice): string {
   main.ele('InvoiceTime').txt(m.InvoiceTime)
   writeParty(main, 'Seller', m.Seller)
   writeParty(main, 'Buyer', m.Buyer)
-  if (m.CheckNumber) main.ele('CheckNumber').txt(m.CheckNumber)
   if (m.BuyerRemark) main.ele('BuyerRemark').txt(m.BuyerRemark)
   if (m.MainRemark) main.ele('MainRemark').txt(m.MainRemark)
   if (m.CustomsClearanceMark) main.ele('CustomsClearanceMark').txt(m.CustomsClearanceMark)
@@ -64,6 +63,7 @@ export function buildF0401Xml(invoice: F0401Invoice): string {
   main.ele('PrintMark').txt(m.PrintMark)
   if (m.NPOBAN) main.ele('NPOBAN').txt(m.NPOBAN)
   main.ele('RandomNumber').txt(m.RandomNumber)
+  if (m.ZeroTaxRateReason) main.ele('ZeroTaxRateReason').txt(m.ZeroTaxRateReason)
 
   const details = doc.ele('Details')
   for (const d of inv.Details) {
@@ -72,6 +72,7 @@ export function buildF0401Xml(invoice: F0401Invoice): string {
     item.ele('Quantity').txt(fmt(d.Quantity))
     if (d.Unit) item.ele('Unit').txt(d.Unit)
     item.ele('UnitPrice').txt(fmt(d.UnitPrice))
+    item.ele('TaxType').txt(d.TaxType ?? inv.Amount.TaxType)
     item.ele('Amount').txt(fmt(d.Amount))
     item.ele('SequenceNumber').txt(String(d.SequenceNumber))
     if (d.Remark) item.ele('Remark').txt(d.Remark)

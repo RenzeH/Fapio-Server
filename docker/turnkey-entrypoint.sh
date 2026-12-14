@@ -9,7 +9,7 @@ set -euo pipefail
 cd /opt/turnkey
 if ! ls run_cmd.sh run_start.sh >/dev/null 2>&1; then
   echo "[fapio] /opt/turnkey 裡沒有 Turnkey（找不到 run_cmd.sh）。"
-  echo "[fapio] 請先把 API_Linux_EINVturnkey_setup_X.X.X.tar.gz 解壓到伺服器的 /srv/fapio/turnkey/"
+  echo "[fapio] 請先在 deploy 資料夾執行：bash turnkey.sh"
   exit 1
 fi
 if [ ! -e jre ]; then ln -s "$JAVA_HOME" jre; fi
@@ -23,12 +23,13 @@ if [ "${1:-}" = "schedule" ]; then
   if ! grep -lsa TurnkeyCmd /proc/*/cmdline >/dev/null 2>&1; then
     echo "[fapio] Turnkey 沒有起來。先進文字模式把資料庫與環境設定做完："
     echo "[fapio]   docker compose run --rm turnkey ./run_cmd.sh   （帳密預設 ADMIN/ADMIN）"
-    tail -n 30 log/Turnkey.log 2>/dev/null || true
+    tail -q -n 30 log/Turnkey.log ./null/-SYS.log 2>/dev/null || true
     exit 1
   fi
   echo "[fapio] Turnkey 排程已在背景啟動，跟著 log 檔："
-  mkdir -p log
-  touch log/Turnkey.log
-  exec tail -n 50 -F log/Turnkey.log
+  # 沒有設定記錄檔名稱時，Turnkey 3.2 會寫到名叫 null 的資料夾，兩邊都看
+  mkdir -p log null
+  touch log/Turnkey.log null/-SYS.log
+  exec tail -q -n 20 -F log/Turnkey.log ./null/-SYS.log
 fi
 exec "$@"

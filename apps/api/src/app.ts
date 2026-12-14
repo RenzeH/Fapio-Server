@@ -24,7 +24,7 @@ import { clearSettingsCache, getSettings } from './settings.js'
 import { validate } from './validate.js'
 
 /** 版本號：/health 與 /v1/me 都用這一個，改一處就好 */
-const VERSION = '0.3.2'
+const VERSION = '0.3.3'
 
 type Env = { Variables: { apiKey: AuthedKey; requestId: string } }
 
@@ -336,8 +336,8 @@ export function createApp(prisma: PrismaClient, cfg: Config) {
           .string()
           .regex(/^(\d{8})?$/, '統一編號須為 8 位數字')
           .optional(),
-        sellerAddress: z.string().max(200).optional(),
-        sellerPersonInCharge: z.string().max(60).optional(),
+        sellerAddress: z.string().max(100).optional(),
+        sellerPersonInCharge: z.string().max(30).optional(),
         sellerEmail: z.union([z.string().email(), z.literal('')]).optional(),
         qrAesKey: z
           .string()
@@ -394,7 +394,7 @@ export function createApp(prisma: PrismaClient, cfg: Config) {
   v1.get('/server/status', apiKeyAuth(prisma, 'invoice:read'), async (c) => {
     const [dbSize, disk, dirs, counts, lastUpload] = await Promise.all([
       databaseSize(prisma),
-      diskUsage(cfg.TURNKEY_B2C_SRC_DIR),
+      diskUsage(cfg.TURNKEY_WORK_DIR),
       pendingFiles(cfg),
       invoiceCounts(prisma),
       prisma.invoice.findFirst({
@@ -766,11 +766,9 @@ export function createApp(prisma: PrismaClient, cfg: Config) {
     },
   )
 
-  /** 手動觸發掃描 Turnkey 下載目錄（平常由排程做） */
+  /** 手動觸發匯入平台送來的檔（平常每小時自動做一次） */
   v1.post('/downloads/sync', apiKeyAuth(prisma, 'invoice:write'), async (c) => {
-    if (!cfg.TURNKEY_DOWNLOAD_DIR)
-      return c.json({ error: 'not_configured', message: '沒有設定 TURNKEY_DOWNLOAD_DIR' }, 409)
-    const r = await periods.syncDownloads(cfg.TURNKEY_DOWNLOAD_DIR)
+    const r = await periods.syncDownloads()
     return c.json(r)
   })
 

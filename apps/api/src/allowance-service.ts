@@ -8,7 +8,7 @@ import {
   taipeiDateTime,
 } from '@fapio/core'
 import type { PrismaClient } from '@fapio/db'
-import { writeToTurnkeyDir } from '@fapio/turnkey'
+import { uploadDir, writeToTurnkeyDir } from '@fapio/turnkey'
 import { z } from 'zod'
 import type { Config } from './config.js'
 import { deliverAllowance, deliveryLock } from './delivery.js'
@@ -336,8 +336,7 @@ export function createAllowanceService(prisma: PrismaClient, cfg: Config) {
         CancelTime: time,
         CancelReason: reason.slice(0, 20),
       })
-      const dir =
-        a.buyerTaxId === B2C_BUYER_IDENTIFIER ? cfg.TURNKEY_B2C_SRC_DIR : cfg.TURNKEY_B2B_SRC_DIR
+      const dir = uploadDir(cfg.TURNKEY_WORK_DIR, 'G0501')
       voidXmlPath = await writeToTurnkeyDir(dir, 'G0501', a.number, xml)
       await prisma.transportLog.create({
         data: {

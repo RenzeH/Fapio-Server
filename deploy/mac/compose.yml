@@ -1,0 +1,38 @@
+# Mac 專用的差異，疊在 ../docker-compose.yml 上面（install.sh 會在 .env 寫好 COMPOSE_FILE，平常不用管）。
+#
+# 為什麼不用 Mac 的資料夾：Mac 的資料夾掛進 Docker 很慢，而且兩個容器之間收不到「有新檔案」的通知。
+# 所以 Turnkey 與工作目錄都放在 Docker 自己的磁碟區，只有憑證放在 Mac 上，方便你把檔案拖進去。
+services:
+  turnkey:
+    volumes: !override
+      - ../docker/turnkey-entrypoint.sh:/usr/local/bin/turnkey-entrypoint.sh:ro
+      - fapio_turnkey:/opt/turnkey
+      - fapio_turnkey_work:/turnkey-work
+      - ${FAPIO_DATA:?請先執行 mac/install.sh}/certs:/turnkey-certs:ro
+    # 設定畫面要連資料庫
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  postgres:
+    # 只給容器用，不開到 Mac 上，免得和你自己裝的 PostgreSQL 搶 5432
+    ports: !reset []
+
+  api:
+    volumes: !override
+      - fapio_turnkey_work:/turnkey-work
+
+  # 要讓 iPhone 或別台電腦連進來才需要：docker compose --profile tunnel up -d
+  tunnel:
+    image: cloudflare/cloudflared:latest
+    container_name: fapio-tunnel
+    restart: unless-stopped
+    profiles: [tunnel]
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
+    depends_on: [api]
+
+volumes:
+  fapio_turnkey:
+  fapio_turnkey_work:

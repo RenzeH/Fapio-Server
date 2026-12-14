@@ -16,19 +16,26 @@ Fapio 的名稱與標誌屬於 JUYUE, LLC，不在授權範圍內。
 
 ## 架設
 
-需要一台有固定 IP 的 Linux 機器與 Docker。Intel／AMD（amd64）與 ARM（arm64）都可以，Docker 會自動選對的版本。
+照步驟做的教學在官網，從安裝到向財政部申請都有：
 
-```bash
-git clone https://github.com/RenzeH/Fapio-Server fapio
-cd fapio/deploy
-sudo mkdir -p /srv/fapio/turnkey /srv/fapio/turnkey-work /srv/fapio/certs
-sudo chown -R 1000:1000 /srv/fapio/turnkey-work
-install -m 600 .env.example .env     # 再填入每一個空白欄位
-docker compose up -d postgres api
-curl http://127.0.0.1:3010/health
-```
+- Mac mini：https://fapio.juyue.tw/docs/self-host-mac/
+- AWS 或其他 Linux 主機：https://fapio.juyue.tw/docs/self-host/
 
-Turnkey 的設定、軟體憑證與驗測，見 https://fapio.juyue.tw/docs/self-host/ 。API 說明見 `docs/API.md`，安全問題見 `SECURITY.md`。
+需要固定 IP 與 Docker。Intel／AMD（amd64）與 ARM（arm64）都可以，Docker 會自動選對的版本。
+
+`deploy/` 裡的程式，Mac 與 Linux 共用：
+
+| 指令 | 做什麼 |
+| --- | --- |
+| `bash mac/install.sh` | 在 Mac 上安裝（Linux 請把 `.env.example` 複製成 `.env` 來填） |
+| `bash new-key.sh 名稱` | 建一把 App 用的金鑰；`bash keys.sh` 看列表或停用 |
+| `bash turnkey.sh` | 下載並安裝財政部 Turnkey |
+| `bash backup.sh`、`bash restore.sh 備份檔` | 備份與還原，也用來搬到新機器 |
+| `bash update.sh` | 先備份，再更新到新版 |
+
+API 說明見 `docs/API.md`，安全問題見 `SECURITY.md`。
+
+發票格式與 Turnkey 3.2.2 的檢查、轉檔都實際跑過；真正送到財政部要先申請開通 IP，上線前請做完平台測試區的自行檢測。
 
 ## 開發
 

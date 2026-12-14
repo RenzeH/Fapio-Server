@@ -1,63 +1,51 @@
-import type { PrismaClient } from '@fapio/db'
-import { type ProcessResultEntry, watchProcessResults } from '@fapio/turnkey'
+import { taipeiDateTime } from '@fapio/core'
+import { createTurnkeyDb, type PrismaClient, type TurnkeyDb } from '@fapio/db'
+import {
+  MESSAGE_LOG_SQL,
+  type MessageLogRow,
+  type MessageResult,
+  readMessageLog,
+} from '@fapio/turnkey'
 
 /**
- * 把一個結果檔套用到發票與折讓。
+ * 把 Turnkey 記下來的結果套用到發票與折讓。
  *
- * 每次啟動都會重讀目錄裡的舊檔（補停機期間漏掉的），所以同一個檔套用第二次必須沒有作用：
- * 以傳輸紀錄裡「這張單＋這個檔」有沒有出現過來判斷。
+ * 同一筆會重複讀到（每分鐘重看最近幾天、重新啟動時重看更久），所以套用第二次必須沒有作用：
+ * 以傳輸紀錄裡「這張單＋這一筆結果」有沒有出現過來判斷。
  */
-export async function applyResults(
-  prisma: PrismaClient,
-  entries: ProcessResultEntry[],
-  file: string,
-) {
-  // 同一張單在一個檔裡可能有好幾列（多個錯誤），所以只在第一次遇到時查有沒有處理過
-  const doneBefore = new Map<string, boolean>()
-  const alreadyApplied = async (target: { invoiceId: string } | { allowanceId: string }) => {
-    const key = Object.values(target)[0] as string
-    let done = doneBefore.get(key)
-    if (done === undefined) {
-      done =
-        (await prisma.transportLog.findFirst({
-          where: { ...target, kind: 'process-result', payload: file },
-          select: { id: true },
-        })) !== null
-      doneBefore.set(key, done)
-    }
-    return done
-  }
+export async function applyResults(prisma: PrismaClient, results: MessageResult[]) {
+  const applied = async (target: { invoiceId: string } | { allowanceId: string }, key: string) =>
+    (await prisma.transportLog.findFirst({
+      where: { ...target, kind: 'process-result', payload: key },
+      select: { id: true },
+    })) !== null
 
-  for (const e of entries) {
-    const number = e.allowanceNumber ?? e.invoiceNumber
-    if (!number) continue
-    const isVoidResult = e.cancel || /[FG]0501|Cancel/i.test(file)
+  for (const e of results) {
     const log = {
       kind: 'process-result',
       ok: e.ok,
-      message: e.ok ? '大平台已接收' : `大平台拒絕：${e.code ?? ''} ${e.description ?? ''}`,
-      payload: file,
+      message: e.ok ? '大平台已接收' : `上傳失敗：${e.code ?? ''} ${e.description ?? ''}`,
+      payload: e.key,
     }
     const result = e.ok
-      ? { resultCode: e.code ?? '0', resultMessage: e.description ?? 'OK' }
+      ? { resultCode: '0', resultMessage: 'OK' }
       : { resultCode: e.code ?? null, resultMessage: e.description ?? null }
-    const data = isVoidResult
+    const data = e.cancel
       ? { status: e.ok ? ('voided' as const) : ('failed' as const), ...result }
       : e.ok
         ? { status: 'uploaded' as const, uploadedAt: new Date(), ...result }
         : { status: 'failed' as const, ...result }
     // 開立的結果可能比作廢晚到：按過作廢的單，狀態只聽作廢的結果
-    const guard = isVoidResult ? {} : { voidedAt: null }
+    const guard = e.cancel ? {} : { voidedAt: null }
 
-    // 字軌號碼是 2 英文 8 數字，折讓單號是純數字
-    if (/^[A-Z]{2}\d{8}$/.test(number)) {
-      const inv = await prisma.invoice.findUnique({ where: { number } })
-      if (!inv || (await alreadyApplied({ invoiceId: inv.id }))) continue
+    if (e.kind === 'invoice') {
+      const inv = await prisma.invoice.findUnique({ where: { number: e.number } })
+      if (!inv || (await applied({ invoiceId: inv.id }, e.key))) continue
       await prisma.$transaction(async (tx) => {
         const { count } = await tx.invoice.updateMany({ where: { id: inv.id, ...guard }, data })
         if (count === 0 && e.ok)
           await tx.invoice.update({ where: { id: inv.id }, data: { uploadedAt: new Date() } })
-        if (count > 0 && e.ok && !isVoidResult)
+        if (count > 0 && e.ok && !e.cancel)
           await tx.trackNumber.update({
             where: { id: inv.trackNumberId },
             data: { state: 'uploaded' },
@@ -65,8 +53,8 @@ export async function applyResults(
         await tx.transportLog.create({ data: { invoiceId: inv.id, ...log } })
       })
     } else {
-      const a = await prisma.allowance.findUnique({ where: { number } })
-      if (!a || (await alreadyApplied({ allowanceId: a.id }))) continue
+      const a = await prisma.allowance.findUnique({ where: { number: e.number } })
+      if (!a || (await applied({ allowanceId: a.id }, e.key))) continue
       await prisma.$transaction(async (tx) => {
         const { count } = await tx.allowance.updateMany({ where: { id: a.id, ...guard }, data })
         if (count === 0 && e.ok)
@@ -77,11 +65,65 @@ export async function applyResults(
   }
 }
 
-/** 監看 Turnkey 的 ProcessResult，把大平台結果寫回發票與折讓的狀態 */
-export function startResultSync(prisma: PrismaClient, dir: string) {
-  return watchProcessResults({
-    processResultDir: dir,
-    onResult: (entries, file) => applyResults(prisma, entries, file),
-    onError: (err, file) => console.error('[result-sync]', file, err),
-  })
+const PAGE = 1000
+const DAY = 86_400_000
+
+/** 讀 since 之後的結果並套用。seen 記得這次開機已經處理過的，省得每分鐘重查 */
+export async function syncResults(
+  prisma: PrismaClient,
+  db: TurnkeyDb,
+  since: Date,
+  seen = new Set<string>(),
+) {
+  const { date } = taipeiDateTime(since)
+  let cursor = ['', '', '']
+  for (;;) {
+    const rows = await db.query<MessageLogRow>(MESSAGE_LOG_SQL, [date, ...cursor, PAGE])
+    const fresh = rows
+      .map(readMessageLog)
+      .filter((r): r is MessageResult => r !== null && !seen.has(r.key))
+    await applyResults(prisma, fresh)
+    for (const r of fresh) seen.add(r.key)
+    const last = rows.at(-1)
+    if (!last || rows.length < PAGE) return
+    cursor = [last.message_dts, last.seqno, last.subseqno]
+  }
+}
+
+/** 開機時先補看 90 天（停機期間漏掉的），之後每分鐘看最近 7 天 */
+export function startResultSync(prisma: PrismaClient, databaseUrl: string, everyMs = 60_000) {
+  const db = createTurnkeyDb(databaseUrl)
+  let seen = new Set<string>()
+  let days = 90
+  let running = false
+  let lastError = ''
+  const tick = async () => {
+    if (running) return
+    running = true
+    try {
+      if (seen.size > 50_000) seen = new Set()
+      await syncResults(prisma, db, new Date(Date.now() - days * DAY), seen)
+      days = 7
+      lastError = ''
+    } catch (e) {
+      // 3D000 沒有這個資料庫、42P01 沒有這張表：Turnkey 還沒裝，不是錯誤
+      const code = (e as { code?: string }).code ?? ''
+      const message =
+        code === '3D000' || code === '42P01'
+          ? 'Turnkey 還沒設定好，等它建立資料庫之後會自動開始讀取結果'
+          : e instanceof Error
+            ? e.message
+            : String(e)
+      if (message !== lastError) console.error('[result-sync]', message)
+      lastError = message
+    } finally {
+      running = false
+    }
+  }
+  void tick()
+  const timer = setInterval(tick, everyMs)
+  return async () => {
+    clearInterval(timer)
+    await db.close()
+  }
 }

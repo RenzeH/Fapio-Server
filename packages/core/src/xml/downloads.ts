@@ -243,12 +243,3 @@ export function parseE0504(xml: string): PrizeList | null {
     })),
   }
 }
-
-/**
- * 認檔案：Turnkey 下載目錄裡的檔名前綴就是訊息代號。
- * 認不出來回 null，呼叫端就跳過。
- */
-export function messageTypeOf(fileName: string): 'E0501' | 'E0502' | 'E0503' | 'E0504' | null {
-  const m = /^(E0501|E0502|E0503|E0504)/i.exec(fileName)
-  return m?.[1] ? (m[1].toUpperCase() as 'E0501') : null
-}

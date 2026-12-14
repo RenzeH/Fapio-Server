@@ -3,17 +3,19 @@
  * 本機：起一個空的 PostgreSQL，名稱用測試專用的（測試會清空資料）。
  * CI：workflow 起 postgres service。
  */
-import { mkdir, mkdtemp, readdir, rm, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createPrisma } from '@fapio/db'
-import { parseProcessResult } from '@fapio/turnkey'
+import { createPrisma, createTurnkeyDb } from '@fapio/db'
+import { downloadDir, UPLOAD_TYPES, type UploadType, uploadDir } from '@fapio/turnkey'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { createApp } from '../app.js'
 import { failureLock, hashKey, ipLimiter, keyLimiter } from '../auth.js'
 import type { Config } from '../config.js'
 import { deliverPending } from '../delivery.js'
-import { applyResults, startResultSync } from '../result-sync.js'
+import { applyResults, syncResults } from '../result-sync.js'
+import { clearSettingsCache } from '../settings.js'
+import { schemaErrors } from './schema.js'
 
 const url = process.env.TEST_DATABASE_URL
 const d = url ? describe : describe.skip
@@ -29,6 +31,10 @@ d('fapio API（整合）', () => {
     return `${new Date().getFullYear()}-${String(m % 2 ? m : m - 1).padStart(2, '0')}`
   })()
 
+  /** 某一種訊息的來源目錄裡現在有哪些檔 */
+  const filesIn = (type: UploadType) =>
+    readdir(uploadDir(cfg.TURNKEY_WORK_DIR, type)).catch(() => [] as string[])
+
   beforeAll(async () => {
     const dir = await mkdtemp(join(tmpdir(), 'fapio-api-'))
     cfg = {
@@ -38,10 +44,8 @@ d('fapio API（整合）', () => {
       SELLER_NAME: '示範商店',
       // 折讓證明單的賣方地址是必填（MIG 特別註明），沒有它開不了折讓
       SELLER_ADDRESS: '臺南市東區裕農路 123 號',
-      TURNKEY_B2C_SRC_DIR: join(dir, 'b2c'),
-      TURNKEY_B2B_SRC_DIR: join(dir, 'b2b'),
-      TURNKEY_PROCESS_RESULT_DIR: '',
-      TURNKEY_DOWNLOAD_DIR: join(dir, 'download'),
+      TURNKEY_WORK_DIR: dir,
+      TURNKEY_DATABASE_URL: undefined,
       ADMIN_TOKEN: 'test-admin-token-1234567890-abcdef',
       ADMIN_ALLOW_REMOTE: false,
       TRUST_CLOUDFLARE: true,
@@ -144,7 +148,7 @@ d('fapio API（整合）', () => {
     expect(j.amounts).toMatchObject({ total: 255, sales: 243, tax: 12 })
     expect(j.status).toBe('queued')
     expect(j.printMark).toBe('N')
-    const files = await readdir(cfg.TURNKEY_B2C_SRC_DIR)
+    const files = await filesIn('F0401')
     expect(files.some((f) => f.startsWith('F0401_AB12345600_'))).toBe(true)
   })
 
@@ -166,7 +170,7 @@ d('fapio API（整合）', () => {
     expect(nums.every((n) => /^AB123456\d{2}$/.test(n))).toBe(true)
   })
 
-  it('B2B 沒買方名稱 → 400；有的話寫進 B2B 目錄', async () => {
+  it('B2B 沒買方名稱 → 400；有的話跟一般發票放同一個目錄', async () => {
     const bad = await app.request('/v1/invoices', {
       method: 'POST',
       headers: H,
@@ -185,7 +189,8 @@ d('fapio API（整合）', () => {
       }),
     })
     expect(ok.status).toBe(201)
-    expect((await readdir(cfg.TURNKEY_B2B_SRC_DIR)).length).toBe(1)
+    const { number } = await ok.json()
+    expect((await filesIn('F0401')).filter((f) => f.includes(number))).toHaveLength(1)
   })
 
   it('列表、查詢、統計', async () => {
@@ -214,9 +219,7 @@ d('fapio API（整合）', () => {
     const aj = await a.json()
     expect(aj.status).toBe('voided')
     expect(aj.sentF0501).toBe(false)
-    expect((await readdir(cfg.TURNKEY_B2C_SRC_DIR)).some((f) => f.includes('AB12345600'))).toBe(
-      false,
-    )
+    expect((await filesIn('F0401')).some((f) => f.includes('AB12345600'))).toBe(false)
     // 模擬 Turnkey 已取走：把 AB12345601 的檔案先刪掉再作廢
     const inv = await prisma.invoice.findUnique({ where: { number: 'AB12345601' } })
     const { unlink } = await import('node:fs/promises')
@@ -228,9 +231,7 @@ d('fapio API（整合）', () => {
       body: JSON.stringify({ reason: '客戶取消' }),
     })
     expect((await b.json()).sentF0501).toBe(true)
-    expect(
-      (await readdir(cfg.TURNKEY_B2C_SRC_DIR)).some((f) => f.startsWith('F0501_AB12345601_')),
-    ).toBe(true)
+    expect((await filesIn('F0501')).some((f) => f.startsWith('F0501_AB12345601_'))).toBe(true)
     const again = await app.request('/v1/invoices/AB12345601/void', {
       method: 'POST',
       headers: H,
@@ -565,7 +566,7 @@ d('fapio API（整合）', () => {
       expect(a.amounts.tax).toBe(20)
       expect(a.amounts.withTax).toBe(420)
       expect(a.items[0].originalInvoiceNumber).toBe(invoiceNumber)
-      const files = await readdir(cfg.TURNKEY_B2C_SRC_DIR)
+      const files = await filesIn('G0401')
       expect(files.some((f) => f.startsWith(`G0401_${a.number}_`))).toBe(true)
     })
 
@@ -653,7 +654,7 @@ d('fapio API（整合）', () => {
       const a = await r.json()
       expect(a.status).toBe('voided')
       expect(a.sentG0501).toBe(false)
-      const files = await readdir(cfg.TURNKEY_B2C_SRC_DIR)
+      const files = await filesIn('G0401')
       expect(files.some((f) => f.startsWith(`G0401_${allowanceNumber}_`))).toBe(false)
     })
 
@@ -716,7 +717,7 @@ d('fapio API（整合）', () => {
       expect(r.status).toBe(200)
       const b = await r.json()
       expect(b.files[0].path).toBeTruthy()
-      const files = await readdir(cfg.TURNKEY_B2C_SRC_DIR)
+      const files = await filesIn('E0402')
       expect(files.some((f) => f.startsWith('E0402_'))).toBe(true)
     })
 
@@ -788,9 +789,14 @@ d('fapio API（整合）', () => {
 
   describe('平台下載檔（進項與中獎）', () => {
     it('掃下載目錄，把 E0502／E0503／E0504 吃進資料庫', async () => {
-      await mkdir(cfg.TURNKEY_DOWNLOAD_DIR, { recursive: true })
-      await writeFile(
-        join(cfg.TURNKEY_DOWNLOAD_DIR, 'E0502_test.xml'),
+      // Turnkey 解開後的檔在「日期／小時」底下，檔名結尾才是訊息代號
+      const put = async (type: 'E0502' | 'E0503' | 'E0504', xml: string) => {
+        const dir = join(downloadDir(cfg.TURNKEY_WORK_DIR, type), '20261214', '09')
+        await mkdir(dir, { recursive: true })
+        await writeFile(join(dir, `v41-20261214-090000000-uuid_${type}`), xml)
+      }
+      await put(
+        'E0502',
         `<?xml version="1.0" encoding="UTF-8"?>
 <Invoice><Main><InvoiceNumber>XY00000001</InvoiceNumber><InvoiceDate>20200115</InvoiceDate>
 <CurrentStatus>1</CurrentStatus><SellerId>87654322</SellerId><SellerName>範例科技</SellerName>
@@ -801,8 +807,8 @@ d('fapio API（整合）', () => {
 <ZeroTaxSalesAmount>0</ZeroTaxSalesAmount><TaxType>1</TaxType><TaxRate>0.05</TaxRate>
 <TaxAmount>100</TaxAmount><TotalAmount>2100</TotalAmount></Amount></Invoice>`,
       )
-      await writeFile(
-        join(cfg.TURNKEY_DOWNLOAD_DIR, 'E0503_test.xml'),
+      await put(
+        'E0503',
         `<?xml version="1.0" encoding="UTF-8"?>
 <Allowance><Main><AllowanceNumber>6902202001200001</AllowanceNumber><AllowanceDate>20200120</AllowanceDate>
 <CurrentStatus>1</CurrentStatus><Seller><Identifier>87654322</Identifier><Name>範例</Name></Seller>
@@ -813,8 +819,8 @@ d('fapio API（整合）', () => {
 <AllowanceSequenceNumber>1</AllowanceSequenceNumber><TaxType>1</TaxType></ProductItem></Details>
 <Amount><TaxAmount>25</TaxAmount><TotalAmount>500</TotalAmount></Amount></Allowance>`,
       )
-      await writeFile(
-        join(cfg.TURNKEY_DOWNLOAD_DIR, 'E0504_test.xml'),
+      await put(
+        'E0504',
         `<?xml version="1.0" encoding="UTF-8"?>
 <Award><Main><HeadBan>12345675</HeadBan><YearMonth>11002</YearMonth><AwardListType>1</AwardListType>
 <TotalRecordCnt>1</TotalRecordCnt><TotalPrizeAmount>200</TotalPrizeAmount>
@@ -915,10 +921,25 @@ d('fapio API（整合）', () => {
   })
 
   describe('送件與結果', () => {
-    const xmlOf = (tag: string, number: string, code = '0', desc = 'OK') =>
-      `<ProcessResult><Result><Code>${code}</Code><Description>${desc}</Description><${tag}>${number}</${tag}></Result></ProcessResult>`
-    const feed = (file: string, tag: string, number: string, code?: string, desc?: string) =>
-      applyResults(prisma, parseProcessResult(xmlOf(tag, number, code, desc)), file)
+    /** 模擬 Turnkey 記下一筆結果。id 不同就是不同的一筆 */
+    const feed = (
+      id: string,
+      type: 'F0401' | 'F0501' | 'G0401' | 'G0501',
+      number: string,
+      code?: string,
+      description?: string,
+    ) =>
+      applyResults(prisma, [
+        {
+          key: id,
+          number,
+          kind: type.startsWith('F') ? 'invoice' : 'allowance',
+          cancel: type.endsWith('0501'),
+          ok: code === undefined,
+          code,
+          description,
+        },
+      ])
     const issue = async (unitPrice = 1050, headers: Record<string, string> = H) => {
       const r = await app.request('/v1/invoices', {
         method: 'POST',
@@ -946,7 +967,7 @@ d('fapio API（整合）', () => {
     const invoice = (number: string) => prisma.invoice.findUniqueOrThrow({ where: { number } })
     const allowance = (number: string) => prisma.allowance.findUniqueOrThrow({ where: { number } })
     const filesOf = async (number: string) =>
-      (await readdir(cfg.TURNKEY_B2C_SRC_DIR)).filter((f) => f.includes(number))
+      (await Promise.all(UPLOAD_TYPES.map(filesIn))).flat().filter((f) => f.includes(number))
 
     beforeAll(async () => {
       ipLimiter.reset()
@@ -965,7 +986,7 @@ d('fapio API（整合）', () => {
       if (xmlPath) await unlink(xmlPath) // Turnkey 已取走
       expect((await (await voidIt(`invoices/${n}`)).json()).sentF0501).toBe(true)
 
-      await feed('/r/F0401-late.xml', 'InvoiceNumber', n)
+      await feed('late', 'F0401', n)
       const after = await invoice(n)
       expect(after.status).toBe('voided')
       expect(after.uploadedAt).not.toBeNull()
@@ -974,58 +995,172 @@ d('fapio API（整合）', () => {
       )
 
       // 作廢被退件才會變成失敗；之後再來的開立結果也蓋不掉
-      await feed('/r/F0501-bad.xml', 'CancelInvoiceNumber', n, 'E9', '作廢退件')
-      await feed('/r/F0401-later.xml', 'InvoiceNumber', n)
+      await feed('bad', 'F0501', n, 'E9', '作廢退件')
+      await feed('later', 'F0401', n)
       expect(await invoice(n)).toMatchObject({ status: 'failed', resultMessage: '作廢退件' })
     })
 
     it('折讓的結果會更新：收下、退件、作廢', async () => {
       const inv = await issue()
       const a = await issueAllowance(inv)
-      await feed('/r/G0401-a.xml', 'AllowanceNumber', a)
+      await feed('a', 'G0401', a)
       expect(await allowance(a)).toMatchObject({ status: 'uploaded', resultCode: '0' })
       expect((await invoice(inv)).status).toBe('queued')
 
-      // 平台也可能把折讓單號放在 InvoiceNumber 欄位
       const b = await issueAllowance(inv)
-      await feed('/r/G0401-b.xml', 'InvoiceNumber', b, 'E1', '買方錯誤')
+      await feed('b', 'G0401', b, 'E1', '買方錯誤')
       expect(await allowance(b)).toMatchObject({ status: 'failed', resultMessage: '買方錯誤' })
 
       await voidIt(`allowances/${a}`)
-      await feed('/r/G0501-a.xml', 'CancelAllowanceNumber', a)
+      await feed('a-void', 'G0501', a)
       expect((await allowance(a)).status).toBe('voided')
     })
 
-    it('同一個結果檔讀第二次沒有作用', async () => {
+    it('同一筆結果讀第二次沒有作用', async () => {
       const n = await issue()
-      await feed('/r/F0401-once.xml', 'InvoiceNumber', n)
-      await feed('/r/F0401-once.xml', 'InvoiceNumber', n)
+      await feed('once', 'F0401', n)
+      await feed('once', 'F0401', n)
       const { id } = await invoice(n)
       expect(
         await prisma.transportLog.count({ where: { invoiceId: id, kind: 'process-result' } }),
       ).toBe(1)
     })
 
-    it('停機期間送到的結果檔，啟動後會補讀', async () => {
-      const n = await issue()
-      const dir = await mkdtemp(join(tmpdir(), 'fapio-result-'))
-      await writeFile(join(dir, 'F0401-offline.xml'), xmlOf('InvoiceNumber', n))
-      const close = startResultSync(prisma, dir)
+    it('從 Turnkey 的資料庫讀結果：收下、退件、處理中，超過一頁也讀得完', async () => {
+      const [ok, bad, busy] = [await issue(), await issue(), await issue()]
+      const name = 'fapio_turnkey_test'
+      await prisma.$executeRawUnsafe(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`)
+      await prisma.$executeRawUnsafe(`CREATE DATABASE ${name}`)
+      const turnkeyUrl = new URL(url as string)
+      turnkeyUrl.pathname = `/${name}`
+      turnkeyUrl.search = ''
+      // 欄位照 Turnkey 3.2.2 的 sql/postgresql
+      const writer = createPrisma(turnkeyUrl.toString())
+      await writer.$executeRawUnsafe(`CREATE TABLE turnkey_message_log (
+        seqno varchar(8), subseqno varchar(5), uuid varchar(40), message_type varchar(10),
+        message_dts varchar(17), status varchar(5), in_out_bound varchar(1),
+        invoice_identifier varchar(30), PRIMARY KEY (seqno, subseqno))`)
+      await writer.$executeRawUnsafe(`CREATE TABLE turnkey_sysevent_log (
+        eventdts varchar(17) PRIMARY KEY, seqno varchar(8), subseqno varchar(5),
+        errorcode varchar(4), message1 varchar(100), message2 varchar(100), message3 varchar(100),
+        message4 varchar(100), message5 varchar(100), message6 varchar(100))`)
+      // 前面塞 1500 筆不認得的，確認會翻頁
+      await writer.$executeRawUnsafe(`INSERT INTO turnkey_message_log
+        SELECT lpad(g::text, 8, '0'), '00001', 'u', 'F0401', '20991231000000000', 'C', 'O',
+               'F0401XX' || lpad(g::text, 8, '0') || '20991231' FROM generate_series(1, 1500) g`)
+      const add = (seq: string, status: string, number: string) =>
+        writer.$executeRawUnsafe(
+          `INSERT INTO turnkey_message_log VALUES ($1, '00001', 'u', 'F0401', '20991231235959000', $2, 'O', $3)`,
+          seq,
+          status,
+          `F0401${number}20991231`,
+        )
+      await add('ZZZ00001', 'C', ok)
+      await add('ZZZ00002', 'E', bad)
+      await add('ZZZ00003', 'G', busy)
+      await writer.$executeRawUnsafe(`INSERT INTO turnkey_sysevent_log VALUES
+        ('20991231235959001', 'ZZZ00002', '00001', '-022', '[E0301] 買方統編', '錯誤|', null, null, null, null)`)
+      await writer.$disconnect()
+
+      const db = createTurnkeyDb(turnkeyUrl.toString())
       try {
-        await expect
-          .poll(async () => (await invoice(n)).status, { timeout: 8000, interval: 200 })
-          .toBe('uploaded')
+        await syncResults(prisma, db, new Date(0))
+        await syncResults(prisma, db, new Date(0)) // 重新開機再讀一次
+        expect(await invoice(ok)).toMatchObject({ status: 'uploaded', resultCode: '0' })
+        expect(await invoice(bad)).toMatchObject({
+          status: 'failed',
+          resultCode: 'E0301',
+          resultMessage: '買方統編錯誤',
+        })
+        expect((await invoice(busy)).status).toBe('queued')
+        const { id } = await invoice(ok)
+        expect(
+          await prisma.transportLog.count({ where: { invoiceId: id, kind: 'process-result' } }),
+        ).toBe(1)
+        // 那是財政部程式的資料，我們只能看
+        await expect(db.query('DELETE FROM turnkey_message_log', [])).rejects.toThrow(/read-only/)
       } finally {
-        await close()
+        await db.close()
       }
-    }, 10_000)
+    })
+
+    describe('產出的 XML 要過財政部的規格', () => {
+      const post = (body: object) =>
+        app.request('/v1/invoices', { method: 'POST', headers: H, body: JSON.stringify(body) })
+      const items = [{ description: '測試品 <&>', quantity: 1.5, unit: '杯', unitPrice: 80 }]
+      const company = { identifier: '87654322', name: '範例科技有限公司' }
+      const phone = { type: '3J0002', id: '/ABC+123' }
+
+      it('每一種開票方式、作廢、折讓、空白字軌都合格', async () => {
+        const bodies = [
+          { items },
+          { items, carrier: phone },
+          { items, donate: { npoban: '25885' } },
+          { items, buyer: company },
+          { items, buyer: company, carrier: phone },
+          { items, buyer: company, carrier: phone, print: true },
+          { items, buyer: { identifier: '0000000000', name: '王小明' }, remark: '備註' },
+          { items, taxType: '3' },
+          { items, taxType: '2', customsClearanceMark: '1', zeroTaxRateReason: '71' },
+        ]
+        for (const b of bodies) {
+          const r = await post(b)
+          expect(r.status, JSON.stringify(b)).toBe(201)
+        }
+        let checked = 0
+        for (const type of UPLOAD_TYPES)
+          for (const f of await filesIn(type)) {
+            const xml = await readFile(join(uploadDir(cfg.TURNKEY_WORK_DIR, type), f), 'utf8')
+            expect(await schemaErrors(type, xml), `${f}\n${xml}`).toEqual([])
+            checked++
+          }
+        expect(checked).toBeGreaterThan(bodies.length)
+        for (const type of ['F0501', 'G0401', 'G0501', 'E0402'] as const)
+          expect((await filesIn(type)).length, type).toBeGreaterThan(0)
+      }, 60_000)
+
+      it('消費者沒留名字時填隨機碼，API 回的名字還是空的', async () => {
+        const j = await (await post({ items })).json()
+        const { xml } = await invoice(j.number)
+        expect(xml).toMatch(
+          new RegExp(
+            `<Identifier>0000000000</Identifier>\\s*<Name>(${j.randomCode}|消費者)</Name>`,
+          ),
+        )
+        expect(j.buyer.name).toBe('')
+      })
+
+      it('Turnkey 會退的組合先擋下來，也不會用掉號碼', async () => {
+        const left = () => prisma.trackNumber.count({ where: { state: 'unused' } })
+        const before = await left()
+        for (const [b, error] of [
+          [{ items, carrier: phone, print: true }, 'carrier_and_print'],
+          [{ items, donate: { npoban: '25885' }, print: true }, 'donate_and_print'],
+          [{ items, taxType: '2' }, 'invalid_request'],
+          [{ items, carrier: { type: 'EG0001', id: ' 123' } }, 'invalid_request'],
+        ] as const) {
+          const r = await post(b)
+          expect(r.status).toBe(400)
+          expect((await r.json()).error).toBe(error)
+        }
+        const address = cfg.SELLER_ADDRESS
+        cfg.SELLER_ADDRESS = ''
+        clearSettingsCache()
+        const r = await post({ items })
+        expect(r.status).toBe(409)
+        expect((await r.json()).error).toBe('seller_address_required')
+        cfg.SELLER_ADDRESS = address
+        clearSettingsCache()
+        expect(await left()).toBe(before)
+      })
+    })
 
     it('寫檔失敗留在 issued，補寫之後變 queued，而且只有一個檔', async () => {
       const inv = await issue() // 先開好，等一下折讓要用
-      const good = cfg.TURNKEY_B2C_SRC_DIR
-      const blocked = join(good, '..', 'blocked')
+      const good = cfg.TURNKEY_WORK_DIR
+      const blocked = join(good, 'blocked')
       await writeFile(blocked, '這是檔案不是目錄，所以寫不進去')
-      cfg.TURNKEY_B2C_SRC_DIR = blocked
+      cfg.TURNKEY_WORK_DIR = blocked
       const n = await issue()
       const a = await issueAllowance(inv)
       const cancelled = await issue()
@@ -1034,7 +1169,7 @@ d('fapio API（整合）', () => {
       expect((await deliverPending(prisma, cfg)).delivered).toBe(0)
       expect((await (await voidIt(`invoices/${cancelled}`)).json()).sentF0501).toBe(false)
 
-      cfg.TURNKEY_B2C_SRC_DIR = good
+      cfg.TURNKEY_WORK_DIR = good
       await rm(blocked)
       await Promise.all([deliverPending(prisma, cfg), deliverPending(prisma, cfg)])
       expect((await invoice(n)).status).toBe('queued')

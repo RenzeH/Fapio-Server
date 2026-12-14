@@ -13,12 +13,15 @@ import {
   taipeiDateTime,
 } from '@fapio/core'
 import { allocateTrackNumber, type InvoiceStatus, type PrismaClient } from '@fapio/db'
-import { writeToTurnkeyDir } from '@fapio/turnkey'
+import { uploadDir, writeToTurnkeyDir } from '@fapio/turnkey'
 import { z } from 'zod'
 import type { Config } from './config.js'
 import { deliverInvoice, deliveryLock } from './delivery.js'
 import { hasControlChars, isValidTaxId } from './security.js'
 import { getSettings } from './settings.js'
+
+/** MIG 的數量與單價最多 7 位小數 */
+const atMost7Decimals = (n: number) => Number(n.toFixed(7)) === n
 
 export const createInvoiceSchema = z
   .object({
@@ -40,18 +43,28 @@ export const createInvoiceSchema = z
             .min(1)
             .max(500)
             .refine((s) => !hasControlChars(s), '不可含控制字元'),
-          quantity: z.number().positive().max(999_999),
+          quantity: z.number().positive().max(999_999).refine(atMost7Decimals, '小數最多 7 位'),
           unit: z
             .string()
             .max(6)
             .refine((s) => !hasControlChars(s), '不可含控制字元')
             .optional(),
-          unitPrice: z.number().nonnegative().max(99_999_999),
+          unitPrice: z
+            .number()
+            .nonnegative()
+            .max(99_999_999)
+            .refine(atMost7Decimals, '小數最多 7 位'),
         }),
       )
       .min(1)
       .max(999),
     taxType: z.enum(['1', '2', '3']).default('1'),
+    /** 零稅率才要填：通關方式 1 非經海關出口、2 經海關出口；原因 71～79（營業稅法第 7 條各款） */
+    customsClearanceMark: z.enum(['1', '2']).optional(),
+    zeroTaxRateReason: z
+      .string()
+      .regex(/^7[1-9]$/, '零稅率原因為 71 到 79')
+      .optional(),
     carrier: z
       .object({
         type: z.string().regex(/^[A-Z0-9]{6}$/, '載具類別 6 碼'),
@@ -71,6 +84,11 @@ export const createInvoiceSchema = z
       .optional(),
   })
   .superRefine((v, ctx) => {
+    if (v.carrier && v.carrier.id !== v.carrier.id.trim())
+      ctx.addIssue({ code: 'custom', path: ['carrier', 'id'], message: '載具號碼前後不可有空白' })
+    for (const field of ['customsClearanceMark', 'zeroTaxRateReason'] as const)
+      if (v.taxType === '2' && !v[field])
+        ctx.addIssue({ code: 'custom', path: [field], message: '零稅率發票必填' })
     if (v.buyer.identifier !== B2C_BUYER_IDENTIFIER && !isValidTaxId(v.buyer.identifier))
       ctx.addIssue({
         code: 'custom',
@@ -134,6 +152,22 @@ export function makeInvoiceService(prisma: PrismaClient, cfg: Config) {
     const printMark: 'Y' | 'N' =
       input.print === true || (!input.carrier && !input.donate) ? 'Y' : 'N'
 
+    if (printMark === 'Y' && input.donate)
+      throw new InvoiceError(400, 'donate_and_print', '捐贈的發票不能列印證明聯')
+    if (printMark === 'Y' && input.carrier && !(isB2B && input.carrier.type === '3J0002'))
+      throw new InvoiceError(
+        400,
+        'carrier_and_print',
+        '存進載具的發票不能列印證明聯（買方是公司且用手機條碼時除外）',
+      )
+    const seller = await sellerBlock()
+    if (!seller.Address)
+      throw new InvoiceError(
+        409,
+        'seller_address_required',
+        '還沒填公司地址。財政部規定發票要有賣方地址，請先到 App 的設定填好再開票',
+      )
+
     const items = normalizeItems(
       input.items.map((i) => ({
         Description: i.description,
@@ -158,14 +192,17 @@ export function makeInvoiceService(prisma: PrismaClient, cfg: Config) {
     const { date, time } = taipeiDateTime(now)
     const code = randomCode()
     const settings = await getSettings(prisma, cfg)
-    const seller = await sellerBlock()
     const inv: F0401Invoice = {
       Main: {
         InvoiceNumber: alloc.number,
         InvoiceDate: date,
         InvoiceTime: time,
         Seller: seller,
-        Buyer: { Identifier: input.buyer.identifier, Name: input.buyer.name },
+        // 消費者沒有留名字時，MIG 要求填「個人識別碼」，用這張的隨機碼；0000 不被接受
+        Buyer: {
+          Identifier: input.buyer.identifier,
+          Name: input.buyer.name || (code === '0000' ? '消費者' : code),
+        },
         InvoiceType: '07',
         DonateMark: input.donate ? '1' : '0',
         ...(input.carrier
@@ -180,6 +217,12 @@ export function makeInvoiceService(prisma: PrismaClient, cfg: Config) {
         PrintMark: printMark,
         ...(input.donate ? { NPOBAN: input.donate.npoban } : {}),
         RandomNumber: code,
+        ...(input.taxType === '2'
+          ? {
+              CustomsClearanceMark: input.customsClearanceMark,
+              ZeroTaxRateReason: input.zeroTaxRateReason,
+            }
+          : {}),
         ...(input.remark ? { MainRemark: input.remark } : {}),
       },
       Details: items,
@@ -323,8 +366,7 @@ export function makeInvoiceService(prisma: PrismaClient, cfg: Config) {
         CancelTime: time,
         CancelReason: reason.slice(0, 20),
       })
-      const dir =
-        inv.buyerTaxId === B2C_BUYER_IDENTIFIER ? cfg.TURNKEY_B2C_SRC_DIR : cfg.TURNKEY_B2B_SRC_DIR
+      const dir = uploadDir(cfg.TURNKEY_WORK_DIR, 'F0501')
       const path = await writeToTurnkeyDir(dir, 'F0501', inv.number, xml)
       await prisma.transportLog.create({
         data: { invoiceId: inv.id, kind: 'void-written', message: `作廢 XML 已寫入 ${path}` },

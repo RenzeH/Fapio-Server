@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest'
 import {
   decodeZoned,
   encodeZoned,
-  messageTypeOf,
   parseE0501,
   parseE0502,
   parseE0503,
@@ -154,14 +153,6 @@ describe('E0504 中獎清冊', () => {
     expect(list?.prizes).toHaveLength(1)
     expect(list?.prizes[0]?.invoiceNumber).toBe('AB12345601')
     expect(list?.prizes[0]?.prizeAmount).toBe(200)
-  })
-})
-
-describe('檔名認訊息類型', () => {
-  it('認得四種', () => {
-    expect(messageTypeOf('E0501_12345675_20260920.xml')).toBe('E0501')
-    expect(messageTypeOf('e0504_x.xml')).toBe('E0504')
-    expect(messageTypeOf('F0401_AB12345600_1.xml')).toBe(null)
   })
 })
 

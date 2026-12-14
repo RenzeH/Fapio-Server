@@ -1,5 +1,6 @@
-import { readdir, statfs } from 'node:fs/promises'
+import { access, readdir, statfs } from 'node:fs/promises'
 import type { PrismaClient } from '@fapio/db'
+import { UPLOAD_TYPES, uploadDir } from '@fapio/turnkey'
 import type { Config } from './config.js'
 
 /**
@@ -38,20 +39,22 @@ export async function diskUsage(path: string) {
   }
 }
 
-/** Turnkey 來源目錄裡還積著幾個 XML —— 這個數字一直漲就代表 Turnkey 沒在跑 */
+/** 來源目錄裡還積著幾個 XML —— 這個數字一直漲就代表 Turnkey 沒在跑 */
 export async function pendingFiles(cfg: Config) {
-  const count = async (dir: string) => {
-    try {
-      return (await readdir(dir)).filter((f) => f.endsWith('.xml')).length
-    } catch {
-      return null
-    }
-  }
-  const [b2c, b2b] = await Promise.all([
-    count(cfg.TURNKEY_B2C_SRC_DIR),
-    count(cfg.TURNKEY_B2B_SRC_DIR),
-  ])
-  return { pendingB2cFiles: b2c, pendingB2bFiles: b2b, installed: b2c !== null }
+  const installed = await access(cfg.TURNKEY_WORK_DIR).then(
+    () => true,
+    () => false,
+  )
+  const counts = await Promise.all(
+    UPLOAD_TYPES.map(async (t) => {
+      // 還沒開過票時，Turnkey 的子目錄可能還不存在，那就是 0 個
+      const names = await readdir(uploadDir(cfg.TURNKEY_WORK_DIR, t)).catch(() => [] as string[])
+      return names.filter((f) => f.endsWith('.xml')).length
+    }),
+  )
+  const pending = installed ? counts.reduce((a, b) => a + b, 0) : null
+  // Turnkey 3.2 起公司與消費者的發票放同一個地方；舊欄位留著給已經裝好的 App 讀
+  return { pendingFiles: pending, pendingB2cFiles: pending, pendingB2bFiles: 0, installed }
 }
 
 export async function invoiceCounts(prisma: PrismaClient) {
