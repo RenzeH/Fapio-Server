@@ -16,7 +16,7 @@ Fapio 的名稱與標誌屬於 JUYUE, LLC，不在授權範圍內。
 
 ## 架設
 
-需要一台有固定 IP 的 Linux 機器與 Docker。
+需要一台有固定 IP 的 Linux 機器與 Docker。Intel／AMD（amd64）與 ARM（arm64）都可以，Docker 會自動選對的版本。
 
 ```bash
 git clone https://github.com/RenzeH/Fapio-Server fapio

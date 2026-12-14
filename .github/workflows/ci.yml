@@ -8,6 +8,9 @@ on:
   pull_request:
   workflow_dispatch: {}
 
+env:
+  IMAGE: ghcr.io/renzeh/fapio-server
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -43,13 +46,28 @@ jobs:
         run: pnpm --filter @fapio/db exec prisma migrate deploy
       - run: pnpm -r test
 
+  # 每種處理器在同種的機器上打包（不用模擬），推上去但先不掛標籤，實際跑起來才算過。
+  # 公開版多做 arm64；我們自己的伺服器是 amd64，不用多花時間。
   image:
     needs: check
     if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        arch: ${{ fromJSON(github.event.repository.private && '["amd64"]' || '["amd64","arm64"]') }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     permissions:
       contents: read
       packages: write
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: fapio
+          POSTGRES_PASSWORD: fapio
+          POSTGRES_DB: fapio_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U fapio -d fapio_test" --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
@@ -61,16 +79,63 @@ jobs:
       - id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/renzeh/fapio-server
-          tags: |
-            type=raw,value=latest
-            type=sha,prefix=sha-
-      - uses: docker/build-push-action@v6
+          images: ${{ env.IMAGE }}
+      - id: build
+        uses: docker/build-push-action@v6
         with:
           context: .
           file: apps/api/Dockerfile
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          platforms: linux/${{ matrix.arch }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
+      - name: 實際啟動（套用 migration、健康檢查）
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          docker run -d --name api --network host \
+            -e DATABASE_URL=postgres://fapio:fapio@127.0.0.1:5432/fapio_test \
+            -e SELLER_TAX_ID=12345675 -e SELLER_NAME=測試 -e ADMIN_TOKEN="$(openssl rand -hex 32)" \
+            -e TURNKEY_B2C_SRC_DIR=/turnkey-work/b2c-storage -e TURNKEY_B2B_SRC_DIR=/turnkey-work/b2b-storage \
+            "$IMAGE@$DIGEST"
+          docker image inspect "$IMAGE@$DIGEST" --format '{{.Architecture}}' | grep -qx '${{ matrix.arch }}'
+          for _ in $(seq 60); do
+            if curl -fsS http://127.0.0.1:3010/health; then exit 0; fi
+            sleep 1
+          done
+          docker logs api
+          exit 1
+      - name: 記下這一份
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: mkdir -p digests && touch "digests/${DIGEST#sha256:}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.arch }}
+          path: digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # 全部的處理器都跑得起來，才一起掛上 latest
+  publish:
+    needs: image
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: digests
+          pattern: digest-*
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - working-directory: digests
+        run: |
+          docker buildx imagetools create -t "$IMAGE:latest" -t "$IMAGE:sha-${GITHUB_SHA::7}" $(printf "$IMAGE@sha256:%s " *)
+          docker buildx imagetools inspect "$IMAGE:latest"
