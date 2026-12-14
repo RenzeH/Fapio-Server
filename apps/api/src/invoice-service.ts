@@ -16,6 +16,7 @@ import { allocateTrackNumber, type InvoiceStatus, type PrismaClient } from '@fap
 import { writeToTurnkeyDir } from '@fapio/turnkey'
 import { z } from 'zod'
 import type { Config } from './config.js'
+import { deliverInvoice, deliveryLock } from './delivery.js'
 import { hasControlChars, isValidTaxId } from './security.js'
 import { getSettings } from './settings.js'
 
@@ -114,7 +115,16 @@ export function makeInvoiceService(prisma: PrismaClient, cfg: Config) {
     }
   }
 
-  async function create(input: CreateInvoiceInput, keyId: string | null = null, now = new Date()) {
+  /**
+   * idem：冪等鍵跟發票寫在同一筆交易裡。分開寫的話，中間出錯會變成
+   * 「發票開好了但鍵沒記到」，對方照文件帶同一個鍵重試就會開出第二張。
+   */
+  async function create(
+    input: CreateInvoiceInput,
+    keyId: string | null = null,
+    now = new Date(),
+    idem: { apiKeyId: string; key: string; requestHash: string } | null = null,
+  ) {
     const period = invoicePeriod(now)
     const isB2B = input.buyer.identifier !== B2C_BUYER_IDENTIFIER
     if (isB2B && !input.buyer.name)
@@ -209,7 +219,7 @@ export function makeInvoiceService(prisma: PrismaClient, cfg: Config) {
       }
     }
 
-    const created = await prisma.invoice.create({
+    const createInvoice = prisma.invoice.create({
       data: {
         number: alloc.number,
         trackNumberId: alloc.id,
@@ -251,19 +261,17 @@ export function makeInvoiceService(prisma: PrismaClient, cfg: Config) {
       },
       include: { items: true },
     })
-    await prisma.trackNumber.update({ where: { id: alloc.id }, data: { state: 'issued' } })
+    const [created] = await prisma.$transaction([
+      createInvoice,
+      prisma.trackNumber.update({ where: { id: alloc.id }, data: { state: 'issued' } }),
+      ...(idem
+        ? [prisma.idempotencyKey.create({ data: { ...idem, invoiceNumber: alloc.number } })]
+        : []),
+    ])
 
-    // 寫進 Turnkey 目錄；失敗不影響「已開立」這件事，狀態留 issued 讓排程重試
+    // 寫進 Turnkey 目錄；失敗不影響「已開立」這件事，狀態留 issued，由 delivery.ts 每分鐘補寫
     try {
-      const dir = isB2B ? cfg.TURNKEY_B2B_SRC_DIR : cfg.TURNKEY_B2C_SRC_DIR
-      const path = await writeToTurnkeyDir(dir, 'F0401', created.number, xml)
-      await prisma.invoice.update({
-        where: { id: created.id },
-        data: { status: 'queued', xmlPath: path },
-      })
-      await prisma.transportLog.create({
-        data: { invoiceId: created.id, kind: 'xml-written', message: `已寫入 ${path}` },
-      })
+      const path = await deliverInvoice(prisma, cfg, created.number)
       return { ...created, status: 'queued' as InvoiceStatus, xmlPath: path }
     } catch (e) {
       await prisma.transportLog.create({
@@ -278,7 +286,10 @@ export function makeInvoiceService(prisma: PrismaClient, cfg: Config) {
     }
   }
 
-  async function voidInvoice(
+  const voidInvoice = (...args: Parameters<typeof voidOne>) =>
+    deliveryLock.run(`invoice:${args[0]}`, () => voidOne(...args))
+
+  async function voidOne(
     number: string,
     reason: string,
     keyId: string | null = null,

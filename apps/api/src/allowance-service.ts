@@ -11,6 +11,7 @@ import type { PrismaClient } from '@fapio/db'
 import { writeToTurnkeyDir } from '@fapio/turnkey'
 import { z } from 'zod'
 import type { Config } from './config.js'
+import { deliverAllowance, deliveryLock } from './delivery.js'
 import { InvoiceError } from './invoice-service.js'
 import { hasControlChars, KeyedLock } from './security.js'
 import { getSettings } from './settings.js'
@@ -268,18 +269,9 @@ export function createAllowanceService(prisma: PrismaClient, cfg: Config) {
     }
     if (!created) throw new InvoiceError(500, 'allocate_failed', '折讓單號配號失敗')
 
-    // 5. 寫進 Turnkey 來源目錄；失敗不影響「已開立」，狀態留 issued 等重試
-    const dir =
-      base.buyerTaxId === B2C_BUYER_IDENTIFIER ? cfg.TURNKEY_B2C_SRC_DIR : cfg.TURNKEY_B2B_SRC_DIR
+    // 5. 寫進 Turnkey 來源目錄；失敗不影響「已開立」，狀態留 issued，由 delivery.ts 每分鐘補寫
     try {
-      const path = await writeToTurnkeyDir(dir, 'G0401', created.number, xml)
-      await prisma.allowance.update({
-        where: { id: created.id },
-        data: { status: 'queued', xmlPath: path },
-      })
-      await prisma.transportLog.create({
-        data: { allowanceId: created.id, kind: 'xml-written', message: `已寫入 ${path}` },
-      })
+      const path = await deliverAllowance(prisma, cfg, created.number)
       return { ...created, status: 'queued' as const, xmlPath: path }
     } catch (e) {
       await prisma.transportLog.create({
@@ -299,7 +291,10 @@ export function createAllowanceService(prisma: PrismaClient, cfg: Config) {
    * 跟發票作廢同樣的取捨：還躺在來源目錄就直接把檔案撤掉，已經被 Turnkey 取走才送 G0501。
    * 折讓沒有「只能作廢本期」的限制。
    */
-  async function voidAllowance(
+  const voidAllowance = (...args: Parameters<typeof voidOne>) =>
+    deliveryLock.run(`allowance:${args[0]}`, () => voidOne(...args))
+
+  async function voidOne(
     number: string,
     reason: string,
     keyId: string | null = null,

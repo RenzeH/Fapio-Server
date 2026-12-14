@@ -9,13 +9,18 @@ import { XMLParser } from 'fast-xml-parser'
 export interface ProcessResultEntry {
   messageId?: string
   invoiceNumber?: string
+  /** 折讓證明單的結果才有 */
+  allowanceNumber?: string
+  /** 結果裡用的是作廢訊息的欄位（CancelInvoiceNumber／CancelAllowanceNumber） */
+  cancel: boolean
   invoiceDate?: string
   code?: string
   description?: string
   ok: boolean
 }
 
-const parser = new XMLParser({ ignoreAttributes: false, trimValues: true })
+// 一律當文字：折讓單號是 16 碼純數字，轉成數值會失準，開頭的 0 也會不見
+const parser = new XMLParser({ ignoreAttributes: false, trimValues: true, parseTagValue: false })
 
 function walk(
   node: unknown,
@@ -50,11 +55,13 @@ export function parseProcessResult(xml: string): ProcessResultEntry[] {
         const description = pick(r, 'Description', 'Message', 'Desc', 'ErrorMessage')
         results.push({
           messageId,
-          invoiceNumber: pick(r, 'InvoiceNumber', 'CancelInvoiceNumber', 'AllowanceNumber'),
+          invoiceNumber: pick(r, 'InvoiceNumber', 'CancelInvoiceNumber'),
+          allowanceNumber: pick(r, 'AllowanceNumber', 'CancelAllowanceNumber'),
+          cancel: pick(r, 'CancelInvoiceNumber', 'CancelAllowanceNumber') !== undefined,
           invoiceDate: pick(r, 'InvoiceDate'),
           code,
           description,
-          ok: code === undefined || code === '0' || /^C0?$/i.test(code) || code === '00000',
+          ok: code === undefined || /^(0+|C0?)$/i.test(code),
         })
       }
     }

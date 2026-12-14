@@ -3,14 +3,17 @@
  * 本機：起一個空的 PostgreSQL，名稱用測試專用的（測試會清空資料）。
  * CI：workflow 起 postgres service。
  */
-import { mkdir, mkdtemp, readdir, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, rm, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createPrisma } from '@fapio/db'
+import { parseProcessResult } from '@fapio/turnkey'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { createApp } from '../app.js'
 import { failureLock, hashKey, ipLimiter, keyLimiter } from '../auth.js'
 import type { Config } from '../config.js'
+import { deliverPending } from '../delivery.js'
+import { applyResults, startResultSync } from '../result-sync.js'
 
 const url = process.env.TEST_DATABASE_URL
 const d = url ? describe : describe.skip
@@ -908,6 +911,212 @@ d('fapio API（整合）', () => {
 
     it('期別格式不對 → 400', async () => {
       expect((await app.request('/v1/tax/vat/2026年9月', { headers: H })).status).toBe(400)
+    })
+  })
+
+  describe('送件與結果', () => {
+    const xmlOf = (tag: string, number: string, code = '0', desc = 'OK') =>
+      `<ProcessResult><Result><Code>${code}</Code><Description>${desc}</Description><${tag}>${number}</${tag}></Result></ProcessResult>`
+    const feed = (file: string, tag: string, number: string, code?: string, desc?: string) =>
+      applyResults(prisma, parseProcessResult(xmlOf(tag, number, code, desc)), file)
+    const issue = async (unitPrice = 1050, headers: Record<string, string> = H) => {
+      const r = await app.request('/v1/invoices', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ items: [{ description: '測試品', quantity: 1, unitPrice }] }),
+      })
+      expect(r.status).toBe(201)
+      return (await r.json()).number as string
+    }
+    const issueAllowance = async (invoiceNumber: string) => {
+      const r = await app.request('/v1/allowances', {
+        method: 'POST',
+        headers: H,
+        body: JSON.stringify({ items: [{ invoiceNumber, seq: 1, totalIncludingTax: 105 }] }),
+      })
+      expect(r.status).toBe(201)
+      return (await r.json()).number as string
+    }
+    const voidIt = (path: string) =>
+      app.request(`/v1/${path}/void`, {
+        method: 'POST',
+        headers: H,
+        body: JSON.stringify({ reason: '測試作廢' }),
+      })
+    const invoice = (number: string) => prisma.invoice.findUniqueOrThrow({ where: { number } })
+    const allowance = (number: string) => prisma.allowance.findUniqueOrThrow({ where: { number } })
+    const filesOf = async (number: string) =>
+      (await readdir(cfg.TURNKEY_B2C_SRC_DIR)).filter((f) => f.includes(number))
+
+    beforeAll(async () => {
+      ipLimiter.reset()
+      keyLimiter.reset()
+      const r = await app.request('/v1/tracks', {
+        method: 'POST',
+        headers: H,
+        body: JSON.stringify({ prefix: 'ZQ', start: 100, end: 149, period }),
+      })
+      expect(r.status).toBe(201)
+    })
+
+    it('開立成功的結果比作廢晚到，狀態還是已作廢', async () => {
+      const n = await issue()
+      const { xmlPath } = await invoice(n)
+      if (xmlPath) await unlink(xmlPath) // Turnkey 已取走
+      expect((await (await voidIt(`invoices/${n}`)).json()).sentF0501).toBe(true)
+
+      await feed('/r/F0401-late.xml', 'InvoiceNumber', n)
+      const after = await invoice(n)
+      expect(after.status).toBe('voided')
+      expect(after.uploadedAt).not.toBeNull()
+      expect((await prisma.trackNumber.findUniqueOrThrow({ where: { number: n } })).state).toBe(
+        'voided',
+      )
+
+      // 作廢被退件才會變成失敗；之後再來的開立結果也蓋不掉
+      await feed('/r/F0501-bad.xml', 'CancelInvoiceNumber', n, 'E9', '作廢退件')
+      await feed('/r/F0401-later.xml', 'InvoiceNumber', n)
+      expect(await invoice(n)).toMatchObject({ status: 'failed', resultMessage: '作廢退件' })
+    })
+
+    it('折讓的結果會更新：收下、退件、作廢', async () => {
+      const inv = await issue()
+      const a = await issueAllowance(inv)
+      await feed('/r/G0401-a.xml', 'AllowanceNumber', a)
+      expect(await allowance(a)).toMatchObject({ status: 'uploaded', resultCode: '0' })
+      expect((await invoice(inv)).status).toBe('queued')
+
+      // 平台也可能把折讓單號放在 InvoiceNumber 欄位
+      const b = await issueAllowance(inv)
+      await feed('/r/G0401-b.xml', 'InvoiceNumber', b, 'E1', '買方錯誤')
+      expect(await allowance(b)).toMatchObject({ status: 'failed', resultMessage: '買方錯誤' })
+
+      await voidIt(`allowances/${a}`)
+      await feed('/r/G0501-a.xml', 'CancelAllowanceNumber', a)
+      expect((await allowance(a)).status).toBe('voided')
+    })
+
+    it('同一個結果檔讀第二次沒有作用', async () => {
+      const n = await issue()
+      await feed('/r/F0401-once.xml', 'InvoiceNumber', n)
+      await feed('/r/F0401-once.xml', 'InvoiceNumber', n)
+      const { id } = await invoice(n)
+      expect(
+        await prisma.transportLog.count({ where: { invoiceId: id, kind: 'process-result' } }),
+      ).toBe(1)
+    })
+
+    it('停機期間送到的結果檔，啟動後會補讀', async () => {
+      const n = await issue()
+      const dir = await mkdtemp(join(tmpdir(), 'fapio-result-'))
+      await writeFile(join(dir, 'F0401-offline.xml'), xmlOf('InvoiceNumber', n))
+      const close = startResultSync(prisma, dir)
+      try {
+        await expect
+          .poll(async () => (await invoice(n)).status, { timeout: 8000, interval: 200 })
+          .toBe('uploaded')
+      } finally {
+        await close()
+      }
+    }, 10_000)
+
+    it('寫檔失敗留在 issued，補寫之後變 queued，而且只有一個檔', async () => {
+      const inv = await issue() // 先開好，等一下折讓要用
+      const good = cfg.TURNKEY_B2C_SRC_DIR
+      const blocked = join(good, '..', 'blocked')
+      await writeFile(blocked, '這是檔案不是目錄，所以寫不進去')
+      cfg.TURNKEY_B2C_SRC_DIR = blocked
+      const n = await issue()
+      const a = await issueAllowance(inv)
+      const cancelled = await issue()
+      expect((await invoice(n)).status).toBe('issued')
+      expect((await allowance(a)).status).toBe('issued')
+      expect((await deliverPending(prisma, cfg)).delivered).toBe(0)
+      expect((await (await voidIt(`invoices/${cancelled}`)).json()).sentF0501).toBe(false)
+
+      cfg.TURNKEY_B2C_SRC_DIR = good
+      await rm(blocked)
+      await Promise.all([deliverPending(prisma, cfg), deliverPending(prisma, cfg)])
+      expect((await invoice(n)).status).toBe('queued')
+      expect((await allowance(a)).status).toBe('queued')
+      expect(await filesOf(n)).toHaveLength(1)
+      expect(await filesOf(a)).toHaveLength(1)
+      // 補寫之前就作廢的，不會被送出去
+      expect(await filesOf(cancelled)).toHaveLength(0)
+    })
+
+    it('檔案寫好了但資料庫沒記到，補寫時沿用原檔', async () => {
+      const n = await issue()
+      const { xmlPath } = await invoice(n)
+      await prisma.invoice.update({
+        where: { number: n },
+        data: { status: 'issued', xmlPath: null },
+      })
+      await deliverPending(prisma, cfg)
+      expect(await invoice(n)).toMatchObject({ status: 'queued', xmlPath })
+      expect(await filesOf(n)).toHaveLength(1)
+    })
+
+    it('冪等鍵跟發票一起寫入：鍵寫不進去就不會留下發票', async () => {
+      const key = 'atomic-key-0001'
+      const n = await issue(1050, { ...H, 'idempotency-key': key })
+      expect((await prisma.idempotencyKey.findFirst({ where: { key } }))?.invoiceNumber).toBe(n)
+      // 讓鍵存在、但指到不存在的發票 → 會走到開立，再撞上唯一鍵
+      await prisma.idempotencyKey.updateMany({ where: { key }, data: { invoiceNumber: 'XX0' } })
+      const before = await prisma.invoice.count()
+      const r = await app.request('/v1/invoices', {
+        method: 'POST',
+        headers: { ...H, 'idempotency-key': key },
+        body: JSON.stringify({ items: [{ description: '測試品', quantity: 1, unitPrice: 1050 }] }),
+      })
+      expect(r.status).toBe(500)
+      expect(await prisma.invoice.count()).toBe(before)
+    })
+  })
+
+  describe('錯誤格式與金鑰權限', () => {
+    const post = async (body: string) => {
+      const r = await app.request('/v1/invoices', { method: 'POST', headers: H, body })
+      return { status: r.status, body: await r.json() }
+    }
+    it('欄位錯誤回 { error, message }，訊息是中文而且說得出哪一欄', async () => {
+      const tax = await post(
+        JSON.stringify({
+          buyer: { identifier: '12345678', name: 'x' },
+          items: [{ description: 'x', quantity: 1, unitPrice: 10 }],
+        }),
+      )
+      expect(tax).toEqual({
+        status: 400,
+        body: {
+          error: 'invalid_request',
+          message: '買方統一編號：統一編號檢核碼不正確',
+          field: 'buyer.identifier',
+        },
+      })
+      const qty = await post(
+        JSON.stringify({ items: [{ description: 'x', quantity: -1, unitPrice: 10 }] }),
+      )
+      expect(qty.body.field).toBe('items.0.quantity')
+      expect(qty.body.message).toMatch(/^第 1 項數量：.*[\u4e00-\u9fff]/)
+    })
+    it('不是 JSON → 400，不是 500', async () => {
+      expect(await post('{壞掉')).toMatchObject({ status: 400, body: { error: 'bad_request' } })
+    })
+    it('管理端點建得出有設定權限的金鑰；亂填的權限不行', async () => {
+      const create = (scopes: string[]) =>
+        app.request('/admin/api-keys', {
+          method: 'POST',
+          headers: { 'x-admin-token': cfg.ADMIN_TOKEN, 'content-type': 'application/json' },
+          body: JSON.stringify({ name: 'app', scopes }),
+        })
+      failureLock.reset()
+      const r = await create(['settings:read', 'settings:write'])
+      expect(r.status).toBe(201)
+      const { key } = await r.json()
+      const s = await app.request('/v1/settings', { headers: { authorization: `Bearer ${key}` } })
+      expect(s.status).toBe(200)
+      expect((await create(['admin:all'])).status).toBe(400)
     })
   })
 })

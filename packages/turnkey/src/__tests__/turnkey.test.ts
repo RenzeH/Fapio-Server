@@ -25,4 +25,26 @@ describe('parseProcessResult（合成範例，待真檔驗證）', () => {
     expect(r[0]).toMatchObject({ messageId: 'UUID-1', invoiceNumber: 'AB12345713', ok: true })
     expect(r[1]).toMatchObject({ invoiceNumber: 'AB12345701', code: 'E0301', ok: false })
   })
+  it('折讓與作廢的欄位分得開', () => {
+    const one = (tag: string) =>
+      parseProcessResult(
+        `<R><Result><Code>0</Code><${tag}>1234202612140001</${tag}></Result></R>`,
+      )[0]
+    expect(one('AllowanceNumber')).toMatchObject({
+      allowanceNumber: '1234202612140001',
+      cancel: false,
+    })
+    expect(one('CancelAllowanceNumber')).toMatchObject({
+      allowanceNumber: '1234202612140001',
+      cancel: true,
+    })
+  })
+  it('純數字的單號原樣保留，不會失準或掉 0', () => {
+    for (const no of ['9999202612149999', '0012202612140001']) {
+      const [r] = parseProcessResult(
+        `<R><Result><Code>0000</Code><AllowanceNumber>${no}</AllowanceNumber></Result></R>`,
+      )
+      expect(r).toMatchObject({ allowanceNumber: no, ok: true })
+    }
+  })
 })

@@ -1,8 +1,8 @@
 import { buildQrPayload } from '@fapio/core'
 import type { PrismaClient } from '@fapio/db'
-import { zValidator } from '@hono/zod-validator'
 import { Hono } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
+import { HTTPException } from 'hono/http-exception'
 import { requestId } from 'hono/request-id'
 import { secureHeaders } from 'hono/secure-headers'
 import { z } from 'zod'
@@ -21,9 +21,10 @@ import {
 } from './security.js'
 import { databaseSize, diskUsage, invoiceCounts, pendingFiles } from './server-status.js'
 import { clearSettingsCache, getSettings } from './settings.js'
+import { validate } from './validate.js'
 
 /** 版本號：/health 與 /v1/me 都用這一個，改一處就好 */
-const VERSION = '0.3.0'
+const VERSION = '0.3.1'
 
 type Env = { Variables: { apiKey: AuthedKey; requestId: string } }
 
@@ -71,6 +72,9 @@ export function createApp(prisma: PrismaClient, cfg: Config) {
   app.onError((err, c) => {
     if (err instanceof InvoiceError)
       return c.json({ error: err.code, message: err.message }, err.status as 400)
+    // 框架自己丟的 4xx（例如 body 不是合法 JSON）是對方的問題，不要回成 500
+    if (err instanceof HTTPException && err.status < 500)
+      return c.json({ error: 'bad_request', message: '請求內容不是合法的 JSON' }, err.status)
     // 不把 stack 或內部訊息回給外面，只留 request id 讓我們對 log
     console.error(`[${c.get('requestId')}]`, err instanceof Error ? err.message : err)
     return c.json({ error: 'internal', message: '伺服器錯誤', requestId: c.get('requestId') }, 500)
@@ -114,13 +118,22 @@ export function createApp(prisma: PrismaClient, cfg: Config) {
   })
   admin.post(
     '/api-keys',
-    zValidator(
+    validate(
       'json',
       z.object({
         name: z.string().min(1).max(60),
         env: z.enum(['live', 'test']).default('live'),
         scopes: z
-          .array(z.enum(['invoice:write', 'invoice:read', 'track:read', 'track:write']))
+          .array(
+            z.enum([
+              'invoice:write',
+              'invoice:read',
+              'track:read',
+              'track:write',
+              'settings:read',
+              'settings:write',
+            ]),
+          )
           .min(1)
           .optional(),
         expiresInDays: z.number().int().min(1).max(730).optional(),
@@ -246,7 +259,7 @@ export function createApp(prisma: PrismaClient, cfg: Config) {
   })
   admin.get(
     '/audit',
-    zValidator('query', z.object({ limit: z.coerce.number().int().min(1).max(500).default(100) })),
+    validate('query', z.object({ limit: z.coerce.number().int().min(1).max(500).default(100) })),
     async (c) => {
       const rows = await prisma.auditLog.findMany({
         orderBy: { at: 'desc' },
@@ -310,7 +323,7 @@ export function createApp(prisma: PrismaClient, cfg: Config) {
   v1.patch(
     '/settings',
     apiKeyAuth(prisma, 'settings:write'),
-    zValidator(
+    validate(
       'json',
       z.object({
         sellerName: z.string().max(60).optional(),
@@ -403,7 +416,7 @@ export function createApp(prisma: PrismaClient, cfg: Config) {
   v1.post(
     '/invoices',
     apiKeyAuth(prisma, 'invoice:write'),
-    zValidator('json', createInvoiceSchema),
+    validate('json', createInvoiceSchema),
     async (c) => {
       const key = c.get('apiKey')
       const body = c.req.valid('json')
@@ -433,18 +446,12 @@ export function createApp(prisma: PrismaClient, cfg: Config) {
             if (inv) return c.json({ ...serialize(inv), replayed: true }, 200)
           }
         }
-        const inv = await svc.create(body, key.id)
-        if (idem)
-          await prisma.idempotencyKey
-            .create({
-              data: {
-                apiKeyId: key.id,
-                key: idem,
-                requestHash: reqHash,
-                invoiceNumber: inv.number,
-              },
-            })
-            .catch(() => {})
+        const inv = await svc.create(
+          body,
+          key.id,
+          new Date(),
+          idem ? { apiKeyId: key.id, key: idem, requestHash: reqHash } : null,
+        )
         await prisma.auditLog.create({
           data: {
             actor: `api-key:${key.prefix}`,
@@ -465,7 +472,7 @@ export function createApp(prisma: PrismaClient, cfg: Config) {
   v1.get(
     '/invoices',
     apiKeyAuth(prisma, 'invoice:read'),
-    zValidator(
+    validate(
       'query',
       z.object({
         status: z.enum(['issued', 'queued', 'uploaded', 'failed', 'voided']).optional(),
@@ -523,7 +530,7 @@ export function createApp(prisma: PrismaClient, cfg: Config) {
   v1.post(
     '/invoices/:number/void',
     apiKeyAuth(prisma, 'invoice:write'),
-    zValidator('json', z.object({ reason: z.string().min(1).max(20) })),
+    validate('json', z.object({ reason: z.string().min(1).max(20) })),
     async (c) => {
       const p = NUMBER.safeParse(c.req.param('number'))
       if (!p.success) return c.json({ error: 'bad_number', message: '發票號碼格式不對' }, 400)
@@ -553,7 +560,7 @@ export function createApp(prisma: PrismaClient, cfg: Config) {
   v1.post(
     '/allowances',
     apiKeyAuth(prisma, 'invoice:write'),
-    zValidator('json', createAllowanceSchema),
+    validate('json', createAllowanceSchema),
     async (c) => {
       const key = c.get('apiKey')
       const a = await allowances.create(c.req.valid('json'), key.id)
@@ -574,7 +581,7 @@ export function createApp(prisma: PrismaClient, cfg: Config) {
   v1.get(
     '/allowances',
     apiKeyAuth(prisma, 'invoice:read'),
-    zValidator(
+    validate(
       'query',
       z.object({
         status: z.enum(['issued', 'queued', 'uploaded', 'failed', 'voided']).optional(),
@@ -632,7 +639,7 @@ export function createApp(prisma: PrismaClient, cfg: Config) {
   v1.post(
     '/allowances/:number/void',
     apiKeyAuth(prisma, 'invoice:write'),
-    zValidator('json', z.object({ reason: z.string().min(1).max(20) })),
+    validate('json', z.object({ reason: z.string().min(1).max(20) })),
     async (c) => {
       const p = ALLOWANCE_NO.safeParse(c.req.param('number'))
       if (!p.success) return c.json({ error: 'bad_number', message: '折讓單號格式不對' }, 400)
@@ -661,7 +668,7 @@ export function createApp(prisma: PrismaClient, cfg: Config) {
   v1.post(
     '/periods/:period/blank-tracks',
     apiKeyAuth(prisma, 'track:write'),
-    zValidator(
+    validate(
       'query',
       z.object({
         dryRun: z
@@ -701,7 +708,7 @@ export function createApp(prisma: PrismaClient, cfg: Config) {
   v1.post(
     '/tracks/import',
     apiKeyAuth(prisma, 'track:write'),
-    zValidator('json', z.object({ xml: z.string().min(1).max(2_000_000) })),
+    validate('json', z.object({ xml: z.string().min(1).max(2_000_000) })),
     async (c) => {
       const key = c.get('apiKey')
       const r = await periods.importAssignedTracks(c.req.valid('json').xml)
@@ -731,7 +738,7 @@ export function createApp(prisma: PrismaClient, cfg: Config) {
   v1.get(
     '/incoming/invoices',
     apiKeyAuth(prisma, 'invoice:read'),
-    zValidator(
+    validate(
       'query',
       z.object({
         period: PERIOD.optional(),
@@ -786,7 +793,7 @@ export function createApp(prisma: PrismaClient, cfg: Config) {
   v1.patch(
     '/incoming/invoices/:number',
     apiKeyAuth(prisma, 'invoice:write'),
-    zValidator('json', z.object({ deductible: z.boolean() })),
+    validate('json', z.object({ deductible: z.boolean() })),
     async (c) => {
       const number = c.req.param('number').toUpperCase()
       const exists = await prisma.incomingInvoice.findUnique({ where: { invoiceNumber: number } })
@@ -803,7 +810,7 @@ export function createApp(prisma: PrismaClient, cfg: Config) {
   v1.get(
     '/incoming/allowances',
     apiKeyAuth(prisma, 'invoice:read'),
-    zValidator('query', z.object({ period: PERIOD.optional() })),
+    validate('query', z.object({ period: PERIOD.optional() })),
     async (c) => {
       const { period } = c.req.valid('query')
       const rows = await prisma.incomingAllowance.findMany({
@@ -827,7 +834,7 @@ export function createApp(prisma: PrismaClient, cfg: Config) {
   v1.get(
     '/prizes',
     apiKeyAuth(prisma, 'invoice:read'),
-    zValidator(
+    validate(
       'query',
       z.object({
         yearMonth: z
@@ -863,7 +870,7 @@ export function createApp(prisma: PrismaClient, cfg: Config) {
   v1.post(
     '/prizes/:number/notified',
     apiKeyAuth(prisma, 'invoice:write'),
-    zValidator('json', z.object({ prizeType: z.string().min(1).max(4) })),
+    validate('json', z.object({ prizeType: z.string().min(1).max(4) })),
     async (c) => {
       const number = c.req.param('number').toUpperCase()
       const { prizeType } = c.req.valid('json')
@@ -890,7 +897,7 @@ export function createApp(prisma: PrismaClient, cfg: Config) {
   v1.patch(
     '/tax/vat/:period',
     apiKeyAuth(prisma, 'invoice:write'),
-    zValidator(
+    validate(
       'json',
       z.object({
         previousCredit: z.number().int().min(0).optional(),
@@ -917,7 +924,7 @@ export function createApp(prisma: PrismaClient, cfg: Config) {
   v1.get(
     '/tracks',
     apiKeyAuth(prisma, 'track:read'),
-    zValidator(
+    validate(
       'query',
       z.object({
         period: z
@@ -962,7 +969,7 @@ export function createApp(prisma: PrismaClient, cfg: Config) {
   v1.post(
     '/tracks',
     apiKeyAuth(prisma, 'track:write'),
-    zValidator(
+    validate(
       'json',
       z.object({
         prefix: z.string().regex(/^[A-Z]{2}$/),

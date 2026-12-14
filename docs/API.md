@@ -30,6 +30,10 @@ curl -s -X POST http://127.0.0.1:3010/admin/api-keys \
 | `invoice:read` | 查詢單張、列表、統計 |
 | `track:read` | 看字軌區段 |
 | `track:write` | 新增字軌區段 |
+| `settings:read` | 看賣方資料 |
+| `settings:write` | 改賣方資料與 QRCode 金鑰。只給管理者用的 App，不要給 POS |
+
+沒寫 `scopes` 時，預設給前四個。
 
 ## 2. 確認手上這把金鑰
 
@@ -49,7 +53,7 @@ curl -s https://invoice.your-company.tw/v1/me -H "Authorization: Bearer $KEY"
     "createdAt": "2026-09-01T02:00:00.000Z"
   },
   "seller": { "taxId": "12345675", "name": "示範商店" },
-  "server": { "version": "0.3.0", "qrSigning": true }
+  "server": { "version": "0.3.1", "qrSigning": true }
 }
 ```
 
@@ -125,7 +129,7 @@ curl -s -X POST https://invoice.your-company.tw/v1/invoices \
 
 | 值 | 意思 |
 | --- | --- |
-| `issued` | 已配號、已存檔，但 XML 還沒寫進 Turnkey 目錄（會重試） |
+| `issued` | 已配號、已存檔，但 XML 還沒寫進 Turnkey 目錄（伺服器每分鐘自動補寫） |
 | `queued` | XML 已就位，等 Turnkey 下一班上傳 |
 | `uploaded` | 大平台已收下 |
 | `failed` | 大平台退件，看 `resultCode`／`resultMessage` |
@@ -229,10 +233,12 @@ curl -s -X POST https://invoice.your-company.tw/v1/tracks \
 
 ## 7. 錯誤
 
-錯誤一律是 `{ "error": "代碼", "message": "中文說明" }`，並帶 `x-request-id` 供追查。
+錯誤一律是 `{ "error": "代碼", "message": "中文說明" }`，並帶 `x-request-id` 供追查。欄位格式錯誤（`invalid_request`）另外有 `field`，例如 `items.0.quantity`。
 
 | HTTP | `error` | 意思 |
 | --- | --- | --- |
+| 400 | `invalid_request` | 欄位格式不對（統編檢核碼、載具、數量…），看 `message` 與 `field` |
+| 400 | `bad_request` | 內容不是合法的 JSON |
 | 400 | `invalid_invoice` | 內容不符 MIG 規格（訊息會說哪裡） |
 | 400 | `zero_amount` | 總金額必須大於 0 |
 | 400 | `buyer_name_required` | B2B 沒給買方名稱 |
@@ -280,7 +286,7 @@ curl -s -X PATCH https://invoice.your-company.tw/v1/settings \
 
 ## 11. 健康檢查
 
-`GET /health` 不需要金鑰，回 `{"status":"ok","db":"ok","version":"0.3.0"}`。適合放進你的監控。
+`GET /health` 不需要金鑰，回 `{"status":"ok","db":"ok","version":"0.3.1"}`。適合放進你的監控。
 
 ## 期末、平台下載檔與申報
 
